@@ -20,6 +20,10 @@ def full_env(monkeypatch, tmp_path):
     """Ambiente completo e válido, para os testes partirem de um estado limpo."""
     for name in preflight.REQUIRED_ENV_VARS:
         monkeypatch.setenv(name, f"valor-{name.lower()}")
+    # Modo `key`, o padrão: as chaves são obrigatórias.
+    monkeypatch.delenv("GOOGLE_AUTH_MODE", raising=False)
+    monkeypatch.delenv("BIGQUERY_PROJECT_ID", raising=False)
+    monkeypatch.setenv("WORKFLOWS_GCP_SERVICE_ACCOUNT", "valor-workflows-sa")
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -199,6 +203,135 @@ def test_lista_de_modelos_da_busca_invalida_aborta_o_boot(full_env, monkeypatch)
         "GEMINI_SEARCH_MODELS[0] (gemini-2.5-flash-lite).timout_s: campo desconhecido "
         "(recebido: 45)",
         "GEMINI_SEARCH_MODELS[1].model: campo obrigatório ausente",
+    ]
+    with pytest.raises(SystemExit):
+        preflight.run_startup_preflight()
+
+
+# --------------------------------------------------------------------------
+# GOOGLE_AUTH_MODE (INFRAVPIA-927)
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def adc_env(full_env, monkeypatch):
+    """Modo `adc` completo, com `google.auth.default()` encontrando credencial."""
+    import google.auth
+
+    chamadas = []
+
+    def fake_default(scopes=None, **_kwargs):
+        chamadas.append(scopes)
+        return object(), "proj-do-metadata"
+
+    monkeypatch.setattr(google.auth, "default", fake_default)
+    monkeypatch.setenv("GOOGLE_AUTH_MODE", "adc")
+    monkeypatch.setenv("BIGQUERY_PROJECT_ID", "proj-dos-jobs")
+    return chamadas
+
+
+def test_lista_fixa_nao_tem_as_chaves():
+    """As chaves são cobradas por modo, não sempre."""
+    assert "GCP_SERVICE_ACCOUNT_CREDENTIALS" not in preflight.REQUIRED_ENV_VARS
+    assert "WORKFLOWS_GCP_SERVICE_ACCOUNT" not in preflight.REQUIRED_ENV_VARS
+    assert "WORKFLOWS_GCS_BUCKET" in preflight.REQUIRED_ENV_VARS
+
+
+@pytest.mark.parametrize(
+    "nome", ["GCP_SERVICE_ACCOUNT_CREDENTIALS", "WORKFLOWS_GCP_SERVICE_ACCOUNT"]
+)
+def test_modo_key_exige_as_chaves(full_env, monkeypatch, nome):
+    monkeypatch.delenv(nome)
+
+    errors = preflight.collect_preflight_errors()
+
+    assert errors == [f"Variável de ambiente obrigatória ausente ou vazia: {nome}"]
+
+
+def test_modo_key_explicito_e_igual_ao_padrao(full_env, monkeypatch):
+    monkeypatch.setenv("GOOGLE_AUTH_MODE", "key")
+    assert preflight.collect_preflight_errors() == []
+
+
+def test_modo_key_nao_consulta_o_adc(full_env, monkeypatch):
+    import google.auth
+
+    def nao_pode(*_a, **_k):
+        raise AssertionError("modo key não chama google.auth.default()")
+
+    monkeypatch.setattr(google.auth, "default", nao_pode)
+    assert preflight.collect_preflight_errors() == []
+
+
+def test_modo_adc_completo_passa_sem_as_chaves(adc_env, monkeypatch):
+    monkeypatch.delenv("GCP_SERVICE_ACCOUNT_CREDENTIALS")
+    monkeypatch.delenv("WORKFLOWS_GCP_SERVICE_ACCOUNT")
+
+    assert preflight.collect_preflight_errors() == []
+    assert adc_env == [["https://www.googleapis.com/auth/cloud-platform"]]
+
+
+def test_modo_adc_ignora_chave_invalida(adc_env, monkeypatch):
+    """O Infisical ainda entrega as chaves; no `adc` nem o formato importa."""
+    monkeypatch.setenv("GCP_SERVICE_ACCOUNT_CREDENTIALS", "nao-e-base64!!")
+
+    assert preflight.check_gcp_credentials() is None
+    assert preflight.collect_preflight_errors() == []
+
+
+@pytest.mark.parametrize("nome", ["BIGQUERY_PROJECT_ID", "WORKFLOWS_GCS_BUCKET"])
+def test_modo_adc_exige_projeto_e_bucket(adc_env, monkeypatch, nome):
+    monkeypatch.setenv(nome, "")
+
+    errors = preflight.collect_preflight_errors()
+
+    assert errors == [f"Variável de ambiente obrigatória ausente ou vazia: {nome}"]
+
+
+def test_modo_adc_sem_credencial_aborta_o_boot(full_env, monkeypatch):
+    import google.auth
+    import google.auth.exceptions
+
+    def sem_credencial(*_a, **_k):
+        raise google.auth.exceptions.DefaultCredentialsError(
+            "File /segredo/caminho.json was not found."
+        )
+
+    monkeypatch.setattr(google.auth, "default", sem_credencial)
+    monkeypatch.setenv("GOOGLE_AUTH_MODE", "adc")
+    monkeypatch.setenv("BIGQUERY_PROJECT_ID", "proj-dos-jobs")
+
+    errors = preflight.collect_preflight_errors()
+
+    assert len(errors) == 1
+    assert "google.auth.default()" in errors[0]
+    assert "DefaultCredentialsError" in errors[0]
+    # Só a classe do erro: a mensagem do google-auth não vai para o log.
+    assert "/segredo/caminho.json" not in errors[0]
+    with pytest.raises(SystemExit):
+        preflight.run_startup_preflight()
+
+
+def test_veredito_do_adc_e_memoizado(adc_env):
+    preflight.check_google_adc()
+    preflight.check_google_adc()
+    assert len(adc_env) == 1
+
+
+@pytest.mark.parametrize("valor", ["ADC", " adc "])
+def test_modo_aceita_caixa_e_espacos(adc_env, monkeypatch, valor):
+    monkeypatch.setenv("GOOGLE_AUTH_MODE", valor)
+    assert preflight.get_google_auth_mode() == "adc"
+    assert preflight.collect_preflight_errors() == []
+
+
+def test_modo_invalido_aborta_o_boot(full_env, monkeypatch):
+    monkeypatch.setenv("GOOGLE_AUTH_MODE", "workload-identity")
+
+    errors = preflight.collect_preflight_errors()
+
+    assert errors == [
+        "GOOGLE_AUTH_MODE inválida: 'workload-identity' (valores aceitos: key, adc)"
     ]
     with pytest.raises(SystemExit):
         preflight.run_startup_preflight()

@@ -313,3 +313,50 @@ def test_tool_excluida_nao_registra_o_check(monkeypatch, fake_env):
     checks.register_default_checks(mcp, registry)
 
     assert "rock_in_rio_lineup" not in registry.names
+
+
+# --------------------------------------------------------------------------
+# GOOGLE_AUTH_MODE (INFRAVPIA-927): o nome do check de credencial no
+# `/health/detail` diz em que modo o pod está.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("modo", "esperado", "ausente"),
+    [
+        (None, "gcp_credentials", "gcp_adc"),
+        ("key", "gcp_credentials", "gcp_adc"),
+        ("adc", "gcp_adc", "gcp_credentials"),
+    ],
+)
+def test_registro_do_check_de_credencial_segue_o_modo(
+    fake_env, modo, esperado, ausente
+):
+    from src.health.registry import HealthRegistry
+
+    if modo is not None:
+        fake_env.GOOGLE_AUTH_MODE = modo
+    registry = HealthRegistry()
+    mcp = types.SimpleNamespace(get_tools=AsyncMock(return_value={"t": 1}))
+
+    checks.register_default_checks(mcp, registry)
+
+    assert esperado in registry.names
+    assert ausente not in registry.names
+
+
+@pytest.mark.asyncio
+async def test_adc_com_credencial_vira_up(monkeypatch):
+    monkeypatch.setattr(checks.preflight, "check_google_adc", lambda: None)
+    assert await checks.check_gcp_adc() is CheckStatus.UP
+
+
+@pytest.mark.asyncio
+async def test_adc_sem_credencial_falha_sem_detalhe(monkeypatch):
+    monkeypatch.setattr(
+        checks.preflight,
+        "check_google_adc",
+        lambda: "GOOGLE_AUTH_MODE=adc, mas ... (DefaultCredentialsError)",
+    )
+    with pytest.raises(HealthCheckError, match="credenciais ADC não encontradas"):
+        await checks.check_gcp_adc()

@@ -244,6 +244,7 @@ async def test_equipments_tools_instructions_and_whitelist(monkeypatch):
         EQUIPMENTS_VALID_THEMES=["saude", "assistencia"],
         GOOGLE_MAPS_API_URL="https://maps.googleapis.com/maps/api/geocode/json",
         GOOGLE_MAPS_API_KEY="google-key",
+        BIGQUERY_LOGS_DATASET_ID="brutos_eai_logs",
     )
     monkeypatch.setitem(sys.modules, "src.config.env", env_module)
     monkeypatch.setitem(

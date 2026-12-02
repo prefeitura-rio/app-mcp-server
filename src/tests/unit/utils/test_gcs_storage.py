@@ -156,3 +156,134 @@ async def test_upload_nao_bloqueia_o_event_loop(bucket):
     assert bucket.blob_value.thread_ident != loop_ident
     # O loop seguiu rodando outras tarefas enquanto o upload acontecia
     assert batidas > 0
+
+
+# ---------------------------------------------------------------------------
+# Modo `adc` (INFRAVPIA-927): sem chave no pod, a URL sai em V4 assinada pelo
+# IAM, com o e-mail e o token da credencial do Workload Identity.
+# ---------------------------------------------------------------------------
+
+
+class FakeAdcCredentials:
+    """Como as do metadata server: e-mail e token só existem depois do refresh."""
+
+    def __init__(self):
+        self.service_account_email = "default"
+        self.token = None
+        self.refreshes = 0
+
+    def refresh(self, request):
+        self.refreshes += 1
+        self.service_account_email = "mcp-server@proj.iam.gserviceaccount.com"
+        self.token = "token-de-acesso"
+
+
+class FakeV4Blob(FakeBlob):
+    def generate_signed_url(self, **kwargs):
+        self.kwargs = kwargs
+        return "https://storage.example/signed-v4"
+
+
+@pytest.fixture
+def adc(monkeypatch):
+    capturado = {"credentials": FakeAdcCredentials(), "client": None}
+    blob = FakeV4Blob()
+
+    monkeypatch.setattr(
+        gcs_mod,
+        "env",
+        types.SimpleNamespace(
+            GOOGLE_AUTH_MODE="adc",
+            BIGQUERY_PROJECT_ID="proj-dos-jobs",
+            WORKFLOWS_GCS_BUCKET="bucket-name",
+            # Ainda entregue pelo Infisical durante a migração; não pode ser lida.
+            WORKFLOWS_GCP_SERVICE_ACCOUNT="nao-e-base64!!",
+        ),
+    )
+
+    def fake_default(scopes=None, **_kwargs):
+        capturado["scopes"] = scopes
+        return capturado["credentials"], "proj-do-metadata"
+
+    monkeypatch.setattr(gcs_mod.google.auth, "default", fake_default)
+
+    def chave_nao_pode_ser_lida():
+        raise AssertionError("modo adc não lê WORKFLOWS_GCP_SERVICE_ACCOUNT")
+
+    monkeypatch.setattr(gcs_mod, "get_credentials_from_env", chave_nao_pode_ser_lida)
+
+    class FakeClient:
+        def __init__(self, credentials, project=None):
+            capturado["client"] = {"credentials": credentials, "project": project}
+
+        def bucket(self, name):
+            capturado["bucket"] = name
+            fake_bucket = FakeBucket()
+            fake_bucket.blob_value = blob
+            return fake_bucket
+
+    monkeypatch.setattr(gcs_mod, "storage", types.SimpleNamespace(Client=FakeClient))
+    capturado["blob"] = blob
+    return capturado
+
+
+@pytest.mark.asyncio
+async def test_modo_adc_assina_v4_pelo_iam(adc):
+    signed_url = await upload_to_gcs(
+        conteudo=b"%PDF-1.4",
+        blob_path="iptu/abc.pdf",
+        content_type="application/pdf",
+        ttl=dt.timedelta(days=7),
+    )
+
+    assert signed_url == "https://storage.example/signed-v4"
+    assert adc["scopes"] == ["https://www.googleapis.com/auth/cloud-platform"]
+    assert adc["client"] == {
+        "credentials": adc["credentials"],
+        "project": "proj-dos-jobs",
+    }
+    assert adc["bucket"] == "bucket-name"
+    assert adc["blob"].content == b"%PDF-1.4"
+    assert adc["credentials"].refreshes == 1
+    # E-mail e token lidos depois do refresh, não o "default" de antes.
+    assert adc["blob"].kwargs == {
+        "version": "v4",
+        "expiration": dt.timedelta(days=7),
+        "method": "GET",
+        "service_account_email": "mcp-server@proj.iam.gserviceaccount.com",
+        "access_token": "token-de-acesso",
+    }
+
+
+@pytest.mark.asyncio
+async def test_modo_adc_sem_projeto_deixa_o_client_inferir(adc, monkeypatch):
+    gcs_mod.env.BIGQUERY_PROJECT_ID = ""
+
+    await upload_to_gcs(
+        conteudo="<html></html>",
+        blob_path="iptu/qrcode-pix/abc.html",
+        content_type="text/html; charset=utf-8",
+        ttl=dt.timedelta(hours=24),
+    )
+
+    assert adc["client"]["project"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modo", ["key", "adc"])
+async def test_validade_acima_de_sete_dias_e_recusada_antes_do_upload(
+    bucket, adc, monkeypatch, modo
+):
+    gcs_mod.env.GOOGLE_AUTH_MODE = modo
+
+    with pytest.raises(ValueError, match="7 dias"):
+        await upload_to_gcs(
+            conteudo=b"%PDF-1.4",
+            blob_path="iptu/abc.pdf",
+            content_type="application/pdf",
+            ttl=dt.timedelta(days=7, seconds=1),
+        )
+
+    # Nada subiu: sem o teto, o arquivo ficaria no bucket sem link válido.
+    assert bucket.blob_value.content is None
+    assert adc["blob"].content is None
