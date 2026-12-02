@@ -34,6 +34,11 @@ VALID_SEVERITIES: tuple[str, ...] = ("baixa", "alta", "critica")
 # digitou (DEV-387).
 _ARGUMENTOS_DO_ENDERECO: tuple[str, ...] = ("address",)
 
+# Argumentos que o `@interceptor` de `create_cor_alert` reporta só como
+# metadado: o relato e o endereço que o cidadão escreveu, que podem trazer nome
+# de pessoa e o endereço de casa (DEV-916).
+_ARGUMENTOS_DO_RELATO: tuple[str, ...] = ("description", "address")
+
 NEIGHBORHOOD_ALIASES: Mapping[str, str] = MappingProxyType(
     {
         "jd america": "jardim america",
@@ -248,6 +253,7 @@ async def geocode_address(address: str) -> dict:
     extract_user_id=lambda args, kwargs: (
         kwargs.get("user_id") or (args[0] if args else "unknown")
     ),
+    free_text_params=_ARGUMENTOS_DO_RELATO,
 )
 async def create_cor_alert(
     user_id: str,
