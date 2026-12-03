@@ -12,6 +12,7 @@ em todo campo não preenchido, como chega em produção.
 
 import asyncio
 import importlib.util
+import re
 import sys
 import types
 from pathlib import Path
@@ -35,9 +36,9 @@ URL = "https://carioca.rio/servicos/iptu"
 SEM_FONTE = "não consegui encontrar informações confiáveis"
 
 
-def _chunk(uri=URI, title="carioca.rio"):
+def _chunk(uri=URI, title="carioca.rio", domain="carioca.rio"):
     return genai_types.GroundingChunk(
-        web=genai_types.GroundingChunkWeb(uri=uri, title=title, domain="carioca.rio")
+        web=genai_types.GroundingChunkWeb(uri=uri, title=title, domain=domain)
     )
 
 
@@ -50,11 +51,11 @@ def _support(start=0, end=len(TEXTO), indices=(0,), segment=True):
     )
 
 
-def _resposta(metadata):
+def _resposta(metadata, texto=TEXTO):
     return genai_types.GenerateContentResponse(
         candidates=[
             genai_types.Candidate(
-                content=genai_types.Content(parts=[genai_types.Part(text=TEXTO)]),
+                content=genai_types.Content(parts=[genai_types.Part(text=texto)]),
                 finish_reason=genai_types.FinishReason.STOP,
                 grounding_metadata=metadata,
             )
@@ -126,15 +127,17 @@ def gemini(monkeypatch):
     monkeypatch.setitem(sys.modules, "test_gemini_citations_module", module)
     spec.loader.exec_module(module)
 
+    resolvidas = dict(RESOLVIDAS)
+
     async def fake_resolve_urls(urls_to_resolve):
         uris = {c.web.uri for c in urls_to_resolve}
-        return {uri: RESOLVIDAS[uri] for uri in uris if uri in RESOLVIDAS}
+        return {uri: resolvidas[uri] for uri in uris if uri in resolvidas}
 
     monkeypatch.setattr(module, "resolve_urls", fake_resolve_urls)
 
-    def buscar(metadata):
+    def buscar(metadata, texto=TEXTO):
         async def generate_content(**_kwargs):
-            return _resposta(metadata)
+            return _resposta(metadata, texto)
 
         module.gemini_service.client = types.SimpleNamespace(
             aio=types.SimpleNamespace(
@@ -143,7 +146,9 @@ def gemini(monkeypatch):
         )
         return asyncio.run(module.gemini_service.google_search(query="iptu 2026"))
 
-    return types.SimpleNamespace(module=module, buscar=buscar, logger=logger)
+    return types.SimpleNamespace(
+        module=module, buscar=buscar, logger=logger, resolvidas=resolvidas
+    )
 
 
 # --- get_citations ---------------------------------------------------------------
@@ -300,3 +305,186 @@ def test_falha_ao_montar_citacoes_devolve_o_texto_sem_fontes(gemini, monkeypatch
     assert result["web_search_queries"] == ["iptu 2026 rio"]
     assert set(result) >= {"id", "model", "query", "tokens_metadata", "finish_reason"}
     assert any("Falha ao montar as citações" in w for w in gemini.logger.warnings)
+
+
+# --- Whitelist de domínios: corte do texto (CHATR-453) ------------------------------
+#
+# Com a whitelist preenchida, sai do texto o trecho cujo suporte só tem fontes
+# barradas. Os índices do grounding são em bytes, como na Gemini API: com acento,
+# o marcador de citação cai deslocado, às vezes dentro do trecho barrado.
+
+URI_BLOG = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/blog"
+URL_BLOG = "https://blog.exemplo.com.br/iptu"
+FORA_DO_ESCOPO = "vêm de fontes que estão fora do escopo"
+
+APROVADA = "O IPTU 2026 pode ser pago em até 10 cotas."
+BARRADA = "Um blog diz que há desconto extra para quem paga à vista."
+MISTA = "O pagamento é feito pelo Carioca Digital."
+SEM_SUPORTE = "Confira os prazos."
+TEXTO_MISTO = f"{APROVADA} {BARRADA} {MISTA} {SEM_SUPORTE}"
+
+
+def _sem_marcadores(texto):
+    """O texto sem os marcadores de citação, que o índice em bytes desloca."""
+    return re.sub(r" \[\d+\]", "", texto)
+
+
+def _trecho(texto, trecho, indices, com_texto=True):
+    """Suporte do trecho, com índices em bytes como a Gemini API devolve."""
+    inicio = len(texto[: texto.index(trecho)].encode())
+    return genai_types.GroundingSupport(
+        segment=genai_types.Segment(
+            start_index=inicio,
+            end_index=inicio + len(trecho.encode()),
+            text=trecho if com_texto else None,
+        ),
+        grounding_chunk_indices=list(indices),
+    )
+
+
+def _metadata_misto(texto=TEXTO_MISTO, barrada=BARRADA, com_texto=True):
+    """Chunk 0 é da prefeitura (aprovado); chunk 1, de um blog (barrado)."""
+    return _metadata(
+        grounding_chunks=[
+            _chunk(),
+            _chunk(uri=URI_BLOG, title="blog.exemplo.com.br", domain=None),
+        ],
+        grounding_supports=[
+            _trecho(texto, APROVADA, [0]),
+            _trecho(texto, barrada, [1], com_texto=com_texto),
+            _trecho(texto, MISTA, [0, 1]),
+        ],
+    )
+
+
+@pytest.fixture
+def com_whitelist(gemini, monkeypatch):
+    dominios = gemini.module.filtro_de_dominios
+    monkeypatch.setattr(
+        dominios,
+        "domain_filter",
+        dominios.FiltroDeDominios(whitelist=["carioca.rio"]),
+    )
+    gemini.resolvidas[URI_BLOG] = {"url": URL_BLOG, "error": None}
+    return gemini
+
+
+def test_whitelist_tira_do_texto_o_trecho_so_de_fonte_barrada(com_whitelist):
+    result = com_whitelist.buscar(_metadata_misto(), TEXTO_MISTO)
+
+    texto = _sem_marcadores(result["text"])
+    assert result["success"] is True
+    assert BARRADA not in texto
+    assert "blog" not in texto
+    # O trecho com uma fonte aprovada fica, mesmo se a outra foi barrada; o
+    # texto sem suporte nenhum também.
+    assert APROVADA in texto
+    assert MISTA in texto
+    assert SEM_SUPORTE in texto
+    assert [s["url"] for s in result["sources"]] == [URL]
+    assert "  " not in result["text"]
+
+
+def test_whitelist_marcador_deslocado_para_dentro_do_trecho_barrado_fica(
+    com_whitelist,
+):
+    """Com "até" antes, o índice em bytes passa do fim da frase aprovada e o
+    marcador dela cai na primeira palavra da barrada. Ele fica no ponto do corte."""
+    result = com_whitelist.buscar(_metadata_misto(), TEXTO_MISTO)
+
+    assert f"{APROVADA} [1] {MISTA}" in result["text"]
+
+
+def test_whitelist_item_de_lista_barrado_sai_com_a_linha(com_whitelist):
+    texto = "Documentos:\n- RG\n- Declaração do blog\n- CPF"
+    metadata = _metadata(
+        grounding_chunks=[
+            _chunk(),
+            _chunk(uri=URI_BLOG, title="blog.exemplo.com.br", domain=None),
+        ],
+        grounding_supports=[
+            _trecho(texto, "RG", [0]),
+            _trecho(texto, "Declaração do blog", [1]),
+            _trecho(texto, "CPF", [0]),
+        ],
+    )
+
+    result = com_whitelist.buscar(metadata, texto)
+
+    corpo = result["text"].split("**Sources:**")[0]
+    assert "blog" not in corpo
+    assert "\n- \n" not in corpo
+    assert "\n\n- " not in corpo
+    assert corpo.startswith("Documentos:\n- RG")
+    assert "- CPF" in corpo
+
+
+def test_whitelist_sem_fonte_aprovada_responde_fora_do_escopo(com_whitelist):
+    metadata = _metadata(
+        grounding_chunks=[
+            _chunk(uri=URI_BLOG, title="blog.exemplo.com.br", domain=None)
+        ],
+        grounding_supports=[_support(indices=[0])],
+    )
+
+    result = com_whitelist.buscar(metadata)
+
+    assert FORA_DO_ESCOPO in result["text"]
+    assert result["sources"] == []
+
+
+def test_whitelist_trecho_que_nao_se_acha_no_texto_descarta_a_resposta(
+    com_whitelist,
+):
+    """Falha fechada: sem achar o trecho, não há garantia de que ele saiu."""
+    result = com_whitelist.buscar(_metadata_misto(com_texto=False), TEXTO_MISTO)
+
+    assert FORA_DO_ESCOPO in result["text"]
+    assert BARRADA not in result["text"]
+    assert result["sources"] == []
+    assert any("não encontrado no texto" in w for w in com_whitelist.logger.warnings)
+
+
+def test_whitelist_sem_supports_nao_devolve_o_texto(com_whitelist):
+    """Sem citação, o texto não tem como ser ligado a uma fonte aprovada."""
+    result = com_whitelist.buscar(
+        _metadata(grounding_chunks=[_chunk()], grounding_supports=None)
+    )
+
+    assert FORA_DO_ESCOPO in result["text"]
+    assert TEXTO not in result["text"]
+
+
+def test_whitelist_falha_ao_montar_citacoes_nao_devolve_o_texto(
+    com_whitelist, monkeypatch
+):
+    def quebra(**_kwargs):
+        raise TypeError("'NoneType' object is not iterable")
+
+    monkeypatch.setattr(com_whitelist.module, "get_citations", quebra)
+
+    result = com_whitelist.buscar(
+        _metadata(grounding_chunks=[_chunk()], grounding_supports=[_support()])
+    )
+
+    assert result["success"] is True
+    assert SEM_FONTE in result["text"]
+    assert TEXTO not in result["text"]
+    assert result["sources"] == []
+
+
+def test_sem_whitelist_o_texto_de_fonte_barrada_fica(gemini, monkeypatch):
+    """Com a whitelist vazia, nada muda: a blacklist corta só o link."""
+    dominios = gemini.module.filtro_de_dominios
+    monkeypatch.setattr(
+        dominios,
+        "domain_filter",
+        dominios.FiltroDeDominios(blacklist=["blog.exemplo.com.br"]),
+    )
+    gemini.resolvidas[URI_BLOG] = {"url": URL_BLOG, "error": None}
+
+    result = gemini.buscar(_metadata_misto(), TEXTO_MISTO)
+
+    assert BARRADA in _sem_marcadores(result["text"])
+    assert URL_BLOG not in result["text"]
+    assert [s["url"] for s in result["sources"]] == [URL]

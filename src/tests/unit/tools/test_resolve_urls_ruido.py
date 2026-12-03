@@ -288,6 +288,8 @@ def test_pior_caso_cabe_na_reserva_da_resolucao(resolve):
 # --------------------------------------------------------------------------------
 # Blacklist de domínios nas citações e na lista de fontes (CHATR-314)
 # --------------------------------------------------------------------------------
+# Sem `_com_filtro`, vale o `domain_filter.yaml` real: whitelist vazia e a
+# blacklist de produção (facebook.com, x.com...).
 
 TEXTO = "Primeiro fato. Segundo fato. Terceiro fato."
 
@@ -541,13 +543,9 @@ def test_fonte_com_dominio_conhecido_que_nao_resolve_segue_com_o_link_do_google(
     assert client.span["gemini.search.unresolved_discarded_count"] == 0
 
 
-def test_blacklist_vazia_nao_descarta_a_fonte_que_nao_resolve(resolve, monkeypatch):
-    """Sem entrada na blacklist não há o que o link do Google possa vazar."""
-    monkeypatch.setattr(
-        resolve.module.blacklist_de_dominios,
-        "domain_blacklist",
-        resolve.module.blacklist_de_dominios.DomainBlacklist([]),
-    )
+def test_listas_vazias_nao_descartam_a_fonte_que_nao_resolve(resolve, monkeypatch):
+    """Sem entrada em nenhuma lista não há o que o link do Google possa vazar."""
+    _com_filtro(resolve.module, monkeypatch)
     response = _resposta((TITULO_DE_PAGINA, None))
     destinos = {_uri(0): 429}
 
@@ -576,3 +574,151 @@ def test_pagina_de_busca_do_google_vinda_pelo_location_some(resolve, monkeypatch
     assert [f["url"] for f in fontes] == ["https://prefeitura.rio/iptu"]
     assert "google.com/search" not in texto
     assert "vertexaisearch" not in texto
+
+
+# --------------------------------------------------------------------------------
+# Whitelist de domínios (CHATR-453)
+# --------------------------------------------------------------------------------
+
+
+def _com_filtro(module, monkeypatch, whitelist=(), blacklist=()):
+    """Troca o filtro carregado do YAML por um com as listas dadas."""
+    monkeypatch.setattr(
+        module.filtro_de_dominios,
+        "domain_filter",
+        module.filtro_de_dominios.FiltroDeDominios(
+            whitelist=whitelist, blacklist=blacklist
+        ),
+    )
+
+
+def test_whitelist_fonte_declarada_fora_dela_nem_e_resolvida(resolve, monkeypatch):
+    _com_filtro(resolve.module, monkeypatch, whitelist=["prefeitura.rio"])
+    response = _resposta(("Notícia", "globo.com"), ("IPTU", "prefeitura.rio"))
+    destinos = {
+        _uri(0): "https://g1.globo.com/rj/noticia",
+        _uri(1): "https://prefeitura.rio/iptu",
+    }
+
+    resolved, client = _resolver(resolve.module, monkeypatch, response, destinos)
+
+    assert client.pedidos == [_uri(1)]
+    assert list(resolved) == [_uri(1)]
+    assert client.span["gemini.search.blocked_whitelist_count"] == 1
+    assert client.span["gemini.search.blocked_blacklist_count"] == 0
+
+
+def test_whitelist_confere_o_host_do_location(resolve, monkeypatch):
+    """Sem domínio declarado, quem decide é o destino: o subdomínio de um domínio
+    da lista passa, o resto sai das citações e da lista de fontes."""
+    _com_filtro(resolve.module, monkeypatch, whitelist=["prefeitura.rio"])
+    response = _resposta(("Post", None), ("IPTU", None), ("Matrícula", None))
+    destinos = {
+        _uri(0): "https://blog.qualquer.com.br/post",
+        _uri(1): "https://prefeitura.rio/iptu",
+        _uri(2): "https://educacao.prefeitura.rio/matricula",
+    }
+
+    resolved, client = _resolver(resolve.module, monkeypatch, response, destinos)
+    texto, fontes = _montar_resposta(resolve.module, response, resolved)
+
+    assert sorted(resolved) == [_uri(1), _uri(2)]
+    assert [f["url"] for f in fontes] == [
+        "https://prefeitura.rio/iptu",
+        "https://educacao.prefeitura.rio/matricula",
+    ]
+    assert "blog.qualquer" not in texto
+    assert client.span["gemini.search.blocked_whitelist_count"] == 1
+
+
+def test_blacklist_veta_o_que_a_whitelist_deixou_passar(resolve, monkeypatch):
+    _com_filtro(
+        resolve.module,
+        monkeypatch,
+        whitelist=["gov.br"],
+        blacklist=["angra.rj.gov.br"],
+    )
+    response = _resposta(("Angra", None), ("Governo", None))
+    destinos = {
+        _uri(0): "https://www.angra.rj.gov.br/servicos",
+        _uri(1): "https://www.gov.br/inss",
+    }
+
+    resolved, client = _resolver(resolve.module, monkeypatch, response, destinos)
+
+    assert list(resolved) == [_uri(1)]
+    assert client.span["gemini.search.blocked_blacklist_count"] == 1
+    assert client.span["gemini.search.blocked_whitelist_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "fonte",
+    [
+        (TITULO_DE_PAGINA, "educacao.prefeitura.rio"),
+        # Sem `domain`, o título com forma de domínio conta como declarado.
+        ("prefeitura.rio", None),
+    ],
+)
+def test_whitelist_fonte_que_nao_resolve_segue_pelo_dominio_declarado(
+    resolve, monkeypatch, fonte
+):
+    """O link do Google é de `vertexaisearch.cloud.google.com`, fora da
+    whitelist: quem decide é o domínio que o grounding declarou."""
+    _com_filtro(resolve.module, monkeypatch, whitelist=["prefeitura.rio"])
+    response = _resposta(fonte)
+    destinos = {_uri(0): 429}
+
+    resolved, client = _resolver(resolve.module, monkeypatch, response, destinos)
+
+    assert resolved[_uri(0)]["url"] == _uri(0)
+    assert client.span["gemini.search.unresolved_count"] == 1
+    assert client.span["gemini.search.blocked_whitelist_count"] == 0
+
+
+def test_whitelist_fonte_que_nao_resolve_sem_dominio_e_descartada(resolve, monkeypatch):
+    _com_filtro(resolve.module, monkeypatch, whitelist=["prefeitura.rio"])
+    response = _resposta((TITULO_DE_PAGINA, None), ("IPTU", "prefeitura.rio"))
+    destinos = {_uri(0): 429, _uri(1): "https://prefeitura.rio/iptu"}
+
+    resolved, client = _resolver(resolve.module, monkeypatch, response, destinos)
+
+    assert list(resolved) == [_uri(1)]
+    assert client.span["gemini.search.unresolved_discarded_count"] == 1
+
+
+def test_whitelist_prazo_esgotado_so_mantem_o_dominio_declarado_na_lista(
+    resolve, monkeypatch
+):
+    _com_filtro(resolve.module, monkeypatch, whitelist=["prefeitura.rio"])
+    monkeypatch.setattr(resolve.module, "URL_RESOLUTION_RESERVE_SECONDS", 0.05)
+
+    async def resolve_urls_travado(**_kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(resolve.module, "resolve_urls", resolve_urls_travado)
+    span = _gravar_span(resolve.module, monkeypatch)
+    response = _resposta(
+        ("Notícia", "globo.com"), ("IPTU", "prefeitura.rio"), ("Matrícula", None)
+    )
+    chunks = response.candidates[0].grounding_metadata.grounding_chunks
+
+    resolved = asyncio.run(
+        resolve.module._resolver_urls_no_prazo(chunks, time.monotonic() + 10)
+    )
+
+    assert resolved == {_uri(1): {"url": _uri(1), "error": "prazo esgotado"}}
+    assert span["gemini.search.blocked_whitelist_count"] == 1
+    assert span["gemini.search.unresolved_discarded_count"] == 1
+
+
+def test_whitelist_nao_libera_a_pagina_de_busca_do_google(resolve, monkeypatch):
+    _com_filtro(resolve.module, monkeypatch, whitelist=["google.com", "prefeitura.rio"])
+    response = _resposta(("google.com", None), ("IPTU", "prefeitura.rio"))
+    destinos = {
+        _uri(0): "https://www.google.com/search?q=iptu+rio",
+        _uri(1): "https://prefeitura.rio/iptu",
+    }
+
+    resolved, _ = _resolver(resolve.module, monkeypatch, response, destinos)
+
+    assert list(resolved) == [_uri(1)]
