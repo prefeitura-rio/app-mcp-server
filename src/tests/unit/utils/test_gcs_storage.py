@@ -12,6 +12,7 @@ teste trava que o trabalho bloqueante sai do event loop.
 import asyncio
 import datetime as dt
 import threading
+import time
 import types
 
 import pytest
@@ -170,24 +171,64 @@ class FakeAdcCredentials:
     def __init__(self):
         self.service_account_email = "default"
         self.token = None
+        self.valid = False
         self.refreshes = 0
 
     def refresh(self, request):
         self.refreshes += 1
         self.service_account_email = "mcp-server@proj.iam.gserviceaccount.com"
-        self.token = "token-de-acesso"
+        self.token = f"token-{self.refreshes}"
+        self.valid = True
+
+
+class FakeUserCredentials:
+    """Como as de `gcloud auth application-default login`: sem e-mail de SA."""
+
+    def __init__(self):
+        self.token = None
+        self.valid = False
+
+    def refresh(self, request):
+        self.token = "token-de-usuario"
+        self.valid = True
 
 
 class FakeV4Blob(FakeBlob):
+    def __init__(self, eventos):
+        super().__init__()
+        self.eventos = eventos
+        self.kwargs = None
+        self.erro_ao_assinar = None
+
+    def upload_from_string(self, content, content_type):
+        self.eventos.append("upload")
+        super().upload_from_string(content, content_type)
+
     def generate_signed_url(self, **kwargs):
+        self.eventos.append("assinatura")
+        if self.erro_ao_assinar is not None:
+            raise self.erro_ao_assinar
         self.kwargs = kwargs
         return "https://storage.example/signed-v4"
 
 
+@pytest.fixture(autouse=True)
+def _limpa_cache_adc():
+    gcs_mod.get_adc_credentials.cache_clear()
+    yield
+    gcs_mod.get_adc_credentials.cache_clear()
+
+
 @pytest.fixture
 def adc(monkeypatch):
-    capturado = {"credentials": FakeAdcCredentials(), "client": None}
-    blob = FakeV4Blob()
+    eventos = []
+    capturado = {
+        "credentials": FakeAdcCredentials(),
+        "client": None,
+        "default_calls": 0,
+        "eventos": eventos,
+        "blob": FakeV4Blob(eventos),
+    }
 
     monkeypatch.setattr(
         gcs_mod,
@@ -202,6 +243,7 @@ def adc(monkeypatch):
     )
 
     def fake_default(scopes=None, **_kwargs):
+        capturado["default_calls"] += 1
         capturado["scopes"] = scopes
         return capturado["credentials"], "proj-do-metadata"
 
@@ -219,22 +261,25 @@ def adc(monkeypatch):
         def bucket(self, name):
             capturado["bucket"] = name
             fake_bucket = FakeBucket()
-            fake_bucket.blob_value = blob
+            fake_bucket.blob_value = capturado["blob"]
             return fake_bucket
 
     monkeypatch.setattr(gcs_mod, "storage", types.SimpleNamespace(Client=FakeClient))
-    capturado["blob"] = blob
     return capturado
+
+
+async def _subir_pdf(ttl=dt.timedelta(days=7)):
+    return await upload_to_gcs(
+        conteudo=b"%PDF-1.4",
+        blob_path="iptu/abc.pdf",
+        content_type="application/pdf",
+        ttl=ttl,
+    )
 
 
 @pytest.mark.asyncio
 async def test_modo_adc_assina_v4_pelo_iam(adc):
-    signed_url = await upload_to_gcs(
-        conteudo=b"%PDF-1.4",
-        blob_path="iptu/abc.pdf",
-        content_type="application/pdf",
-        ttl=dt.timedelta(days=7),
-    )
+    signed_url = await _subir_pdf()
 
     assert signed_url == "https://storage.example/signed-v4"
     assert adc["scopes"] == ["https://www.googleapis.com/auth/cloud-platform"]
@@ -251,12 +296,93 @@ async def test_modo_adc_assina_v4_pelo_iam(adc):
         "expiration": dt.timedelta(days=7),
         "method": "GET",
         "service_account_email": "mcp-server@proj.iam.gserviceaccount.com",
-        "access_token": "token-de-acesso",
+        "access_token": "token-1",
     }
 
 
 @pytest.mark.asyncio
-async def test_modo_adc_sem_projeto_deixa_o_client_inferir(adc, monkeypatch):
+async def test_modo_adc_assina_antes_de_subir(adc):
+    await _subir_pdf()
+
+    assert adc["eventos"] == ["assinatura", "upload"]
+
+
+@pytest.mark.asyncio
+async def test_modo_adc_falha_do_sign_blob_nao_sobe_nada(adc):
+    """403, quota ou IAM fora: sem URL, o arquivo não pode ficar no bucket."""
+    adc["blob"].erro_ao_assinar = RuntimeError("403 signBlob negado")
+
+    with pytest.raises(RuntimeError, match="signBlob"):
+        await _subir_pdf()
+
+    assert adc["eventos"] == ["assinatura"]
+    assert adc["blob"].content is None
+
+
+@pytest.mark.asyncio
+async def test_modo_adc_reaproveita_as_credenciais_e_so_renova_o_que_expirou(adc):
+    await _subir_pdf()
+    await _subir_pdf()
+
+    assert adc["default_calls"] == 1
+    assert adc["credentials"].refreshes == 1
+    assert adc["blob"].kwargs["access_token"] == "token-1"
+
+    # Token expirado: renova uma vez e assina com o novo.
+    adc["credentials"].valid = False
+    await _subir_pdf()
+
+    assert adc["default_calls"] == 1
+    assert adc["credentials"].refreshes == 2
+    assert adc["blob"].kwargs["access_token"] == "token-2"
+
+
+@pytest.mark.asyncio
+async def test_modo_adc_uploads_simultaneos_renovam_uma_vez_so(adc):
+    """Os uploads rodam em threads; sem o lock, cada uma renovaria o token."""
+
+    class RefreshLento(FakeAdcCredentials):
+        def refresh(self, request):
+            time.sleep(0.05)
+            super().refresh(request)
+
+    adc["credentials"] = RefreshLento()
+
+    await asyncio.gather(*(_subir_pdf() for _ in range(5)))
+
+    assert adc["credentials"].refreshes == 1
+
+
+@pytest.mark.asyncio
+async def test_modo_adc_com_credencial_de_usuario_falha_antes_de_subir(adc):
+    adc["credentials"] = FakeUserCredentials()
+
+    with pytest.raises(RuntimeError, match="--impersonate-service-account"):
+        await _subir_pdf()
+
+    assert adc["eventos"] == []
+    assert adc["blob"].content is None
+
+
+@pytest.mark.asyncio
+async def test_modo_adc_com_email_default_mesmo_apos_refresh_falha(adc):
+    """Metadata server que não resolve a service account: e-mail segue "default"."""
+
+    class SemServiceAccount(FakeAdcCredentials):
+        def refresh(self, request):
+            super().refresh(request)
+            self.service_account_email = "default"
+
+    adc["credentials"] = SemServiceAccount()
+
+    with pytest.raises(RuntimeError, match="GOOGLE_AUTH_MODE=adc"):
+        await _subir_pdf()
+
+    assert adc["eventos"] == []
+
+
+@pytest.mark.asyncio
+async def test_modo_adc_sem_projeto_deixa_o_client_inferir(adc):
     gcs_mod.env.BIGQUERY_PROJECT_ID = ""
 
     await upload_to_gcs(
@@ -269,6 +395,34 @@ async def test_modo_adc_sem_projeto_deixa_o_client_inferir(adc, monkeypatch):
     assert adc["client"]["project"] is None
 
 
+def test_modo_key_ignora_o_projeto_configurado(monkeypatch):
+    """O cliente do modo `key` é o de sempre: sem `project`, vale o da chave."""
+    capturado = {}
+    monkeypatch.setattr(
+        gcs_mod,
+        "env",
+        types.SimpleNamespace(
+            GOOGLE_AUTH_MODE="key",
+            BIGQUERY_PROJECT_ID="proj-dos-jobs",
+            WORKFLOWS_GCS_BUCKET="bucket-name",
+        ),
+    )
+    monkeypatch.setattr(gcs_mod, "get_credentials_from_env", lambda: "credentials")
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            capturado.update(kwargs)
+
+        def bucket(self, name):
+            return "o-bucket"
+
+    monkeypatch.setattr(gcs_mod, "storage", types.SimpleNamespace(Client=FakeClient))
+
+    gcs_mod.get_workflows_bucket()
+
+    assert capturado == {"credentials": "credentials"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("modo", ["key", "adc"])
 async def test_validade_acima_de_sete_dias_e_recusada_antes_do_upload(
@@ -277,12 +431,7 @@ async def test_validade_acima_de_sete_dias_e_recusada_antes_do_upload(
     gcs_mod.env.GOOGLE_AUTH_MODE = modo
 
     with pytest.raises(ValueError, match="7 dias"):
-        await upload_to_gcs(
-            conteudo=b"%PDF-1.4",
-            blob_path="iptu/abc.pdf",
-            content_type="application/pdf",
-            ttl=dt.timedelta(days=7, seconds=1),
-        )
+        await _subir_pdf(ttl=dt.timedelta(days=7, seconds=1))
 
     # Nada subiu: sem o teto, o arquivo ficaria no bucket sem link válido.
     assert bucket.blob_value.content is None

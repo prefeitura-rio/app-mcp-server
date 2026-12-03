@@ -4,7 +4,8 @@ Credencial, projeto e tabelas de log do BigQuery conforme o `env` (INFRAVPIA-927
 O padrão (`GOOGLE_AUTH_MODE` ausente) precisa reproduzir exatamente o de antes:
 a chave de `GCP_SERVICE_ACCOUNT_CREDENTIALS`, o projeto da chave e as tabelas
 em `rj-iplanrio.brutos_eai_logs`. No modo `adc`, a credencial vem de
-`google.auth.default()` e o projeto, de `BIGQUERY_PROJECT_ID`.
+`google.auth.default()` e o projeto, de `BIGQUERY_PROJECT_ID`, que o modo `key`
+ignora.
 """
 
 import base64
@@ -130,7 +131,9 @@ def test_sem_modo_usa_a_chave_e_o_projeto_dela(monkeypatch, capturas):
     assert client.project == "proj-da-chave"
 
 
-def test_modo_key_com_projeto_configurado_roda_os_jobs_nele(monkeypatch, capturas):
+def test_modo_key_ignora_o_projeto_configurado(monkeypatch, capturas):
+    """`BIGQUERY_PROJECT_ID` é do modo `adc`: um rollback para `key` que a
+    esqueça no manifest continua rodando os jobs no projeto da chave."""
     module = _carregar_bigquery(
         monkeypatch,
         "bq_auth_key_projeto",
@@ -141,13 +144,14 @@ def test_modo_key_com_projeto_configurado_roda_os_jobs_nele(monkeypatch, captura
 
     client = module.get_bigquery_client()
 
+    assert capturas["adc"] == []
     assert client.credentials.origem == "chave"
-    assert client.project == "proj-dos-jobs"
+    assert client.project == "proj-da-chave"
 
 
-def test_modo_key_com_projeto_vazio_mantem_o_da_chave(monkeypatch, capturas):
+def test_sem_modo_tambem_ignora_o_projeto_configurado(monkeypatch, capturas):
     module = _carregar_bigquery(
-        monkeypatch, "bq_auth_key_vazio", GOOGLE_AUTH_MODE="key", BIGQUERY_PROJECT_ID=""
+        monkeypatch, "bq_auth_padrao_projeto", BIGQUERY_PROJECT_ID="proj-dos-jobs"
     )
     _stub_credenciais(monkeypatch, module, capturas)
 

@@ -69,14 +69,14 @@ GOOGLE_AUTH_MODE=key
 GCP_SERVICE_ACCOUNT_CREDENTIALS=
 # Chave do bucket de workflows; obrigatória só no modo `key`
 WORKFLOWS_GCP_SERVICE_ACCOUNT=
-# Projeto onde rodam os jobs do BigQuery; no modo `key`, vazio usa o projeto da chave; obrigatório no modo `adc`
+# Projeto onde rodam os jobs do BigQuery e o cliente do GCS; obrigatório no modo `adc` e ignorado no `key`, que usa o projeto da chave
 BIGQUERY_PROJECT_ID=
 # Projeto e dataset das tabelas de log (`mcp`, `cor_alerts`, `cor_alerts_queue`)
 BIGQUERY_LOGS_PROJECT_ID=rj-iplanrio
 BIGQUERY_LOGS_DATASET_ID=brutos_eai_logs
 ```
 
-No modo `adc` as duas chaves são ignoradas, mesmo preenchidas, e a signed URL do bucket sai em V4 assinada pelo IAM: a service account precisa de `iam.serviceAccounts.signBlob` sobre si mesma, e a validade máxima é de 7 dias. O `/health/detail` mostra o modo pelo nome do check: `gcp_credentials` no `key`, `gcp_adc` no `adc`.
+Cada modo exige as suas variáveis e ignora as do outro: no `key`, sem uma das chaves o servidor não sobe, e `BIGQUERY_PROJECT_ID` não muda nada; no `adc`, as duas chaves são ignoradas, mesmo preenchidas. No `adc` a signed URL do bucket sai em V4 assinada pelo IAM: a service account precisa de `iam.serviceAccounts.signBlob` sobre si mesma, e a validade máxima é de 7 dias. Fora do GKE, credencial de usuário não assina; use `gcloud auth application-default login --impersonate-service-account=<sa>` (exige `roles/iam.serviceAccountTokenCreator` na service account). O `/health/detail` mostra o modo pelo nome do check: `gcp_credentials` no `key`, `gcp_adc` no `adc`.
 
 
 ### REDIS port-forward

@@ -55,8 +55,9 @@ def get_bigquery_client() -> bigquery.Client:
     A credencial depende de `GOOGLE_AUTH_MODE` (INFRAVPIA-927): `key` usa a
     chave de `GCP_SERVICE_ACCOUNT_CREDENTIALS`; `adc` usa
     `google.auth.default()`, que no GKE é a service account do Workload
-    Identity. O projeto dos jobs é `BIGQUERY_PROJECT_ID`; vazio (só possível no
-    modo `key`), vale o `project_id` da chave.
+    Identity. O projeto dos jobs é o `project_id` da chave no modo `key`, como
+    sempre foi (`BIGQUERY_PROJECT_ID` é ignorada), e `BIGQUERY_PROJECT_ID` no
+    `adc`.
 
     Returns:
         bigquery.Client: The BigQuery client (singleton for the process lifetime)
@@ -68,11 +69,10 @@ def get_bigquery_client() -> bigquery.Client:
     # `getattr` com padrão porque os stubs de `env` dos testes são mínimos.
     if getattr(env, "GOOGLE_AUTH_MODE", "key") == "adc":
         credentials, _ = google.auth.default(scopes=scopes)
-        default_project = None
+        project = getattr(env, "BIGQUERY_PROJECT_ID", "") or None
     else:
         credentials = get_gcp_credentials(scopes=scopes)
-        default_project = credentials.project_id
-    project = getattr(env, "BIGQUERY_PROJECT_ID", "") or default_project
+        project = credentials.project_id
     return bigquery.Client(credentials=credentials, project=project)
 
 

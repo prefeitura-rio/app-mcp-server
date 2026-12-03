@@ -5,7 +5,7 @@ from loguru import logger
 
 from src.config.gemini_search import ENV_NAME as SEARCH_CONFIG_ENV_NAME
 from src.config.gemini_search import parse_search_config
-from src.config.google_auth import MODE_ADC, parse_google_auth_mode
+from src.config.google_auth import MODE_ADC, MODE_KEY, parse_google_auth_mode
 from src.utils.infisical import getenv_or_action
 
 
@@ -44,7 +44,8 @@ GOOGLE_AUTH_MODE = parse_google_auth_mode(
     getenv_or_action("GOOGLE_AUTH_MODE", action="ignore")
 )
 
-# Obrigatória só no modo `key` (o preflight cobra); no `adc` não é lida.
+# Obrigatória no modo `key` (cobrada abaixo, junto com
+# `GCP_SERVICE_ACCOUNT_CREDENTIALS`); no `adc` não é lida.
 WORKFLOWS_GCP_SERVICE_ACCOUNT = getenv_or_action(
     "WORKFLOWS_GCP_SERVICE_ACCOUNT", default="", action="ignore"
 )
@@ -100,16 +101,29 @@ GOOGLE_MAPS_API_KEY = getenv_or_action("GOOGLE_MAPS_API_KEY")
 SHORT_API_URL = getenv_or_action("SHORT_API_URL")
 SHORT_API_TOKEN = getenv_or_action("SHORT_API_TOKEN")
 
-# Obrigatória só no modo `key` (o preflight cobra); no `adc` não é lida.
+# Obrigatória no modo `key`; no `adc` não é lida.
 GCP_SERVICE_ACCOUNT_CREDENTIALS = getenv_or_action(
     "GCP_SERVICE_ACCOUNT_CREDENTIALS", default="", action="ignore"
 )
-# Projeto onde rodam os jobs do BigQuery (e o cliente do GCS no modo `adc`). No
-# modo `key`, vazia vale o `project_id` da chave, como sempre foi; no `adc` é
-# obrigatória, porque a credencial do Workload Identity não traz projeto.
+# Projeto onde rodam os jobs do BigQuery e o cliente do GCS, só no modo `adc`,
+# em que é obrigatória: a credencial do Workload Identity não traz projeto. No
+# modo `key` é ignorada e vale o `project_id` da chave, como sempre foi — assim
+# um rollback do modo que esqueça a variável no manifest não muda nada.
 BIGQUERY_PROJECT_ID = getenv_or_action(
     "BIGQUERY_PROJECT_ID", default="", action="ignore"
 ).strip()
+# Cada modo derruba o import sem as suas variáveis, como as obrigatórias de
+# sempre; o preflight reporta todas de uma vez antes disso.
+if GOOGLE_AUTH_MODE == MODE_KEY:
+    for _nome, _valor in (
+        ("GCP_SERVICE_ACCOUNT_CREDENTIALS", GCP_SERVICE_ACCOUNT_CREDENTIALS),
+        ("WORKFLOWS_GCP_SERVICE_ACCOUNT", WORKFLOWS_GCP_SERVICE_ACCOUNT),
+    ):
+        if not _valor.strip():
+            raise EnvironmentError(
+                f"Environment variable {_nome} is not set "
+                "(obrigatória com GOOGLE_AUTH_MODE=key)."
+            )
 if GOOGLE_AUTH_MODE == MODE_ADC:
     if not BIGQUERY_PROJECT_ID:
         raise EnvironmentError(
