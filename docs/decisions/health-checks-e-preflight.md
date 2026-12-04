@@ -103,7 +103,7 @@ boot ─► run_startup_preflight()      src/health/preflight.py
 
 O `HealthRegistry` (`src/health/registry.py`) dá quatro garantias ao endpoint: nenhum check pode derrubar a resposta (toda exceção vira `DOWN`), pendurá-la (timeout por check de 2s + teto global de 3s), martelar uma dependência (cache TTL de 10s + single-flight por lock) ou vazar credencial (sanitização).
 
-Checks registrados: `gcp_credentials`, `data_files`, `tool_registry` sempre; `redis`, `bigquery`, `keycloak_jwks`, `external_tables` apenas fora do ambiente local.
+Checks registrados: `gcp_credentials` (ou `gcp_adc` com `GOOGLE_AUTH_MODE=adc`, INFRAVPIA-927), `data_files`, `tool_registry` sempre; `redis`, `bigquery`, `keycloak_jwks`, `external_tables` apenas fora do ambiente local.
 
 ## Correções de defeitos encontrados no caminho
 

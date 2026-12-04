@@ -5,6 +5,7 @@ from loguru import logger
 
 from src.config.gemini_search import ENV_NAME as SEARCH_CONFIG_ENV_NAME
 from src.config.gemini_search import parse_search_config
+from src.config.google_auth import MODE_ADC, MODE_KEY, parse_google_auth_mode
 from src.utils.infisical import getenv_or_action
 
 
@@ -34,7 +35,20 @@ MCP_STATELESS_HTTP = getenv_bool(
     "MCP_STATELESS_HTTP", default="false" if IS_LOCAL else "true"
 )
 
-WORKFLOWS_GCP_SERVICE_ACCOUNT = getenv_or_action("WORKFLOWS_GCP_SERVICE_ACCOUNT")
+# De onde vêm as credenciais do Google Cloud (INFRAVPIA-927): `key` (padrão)
+# usa as chaves em base64 de `WORKFLOWS_GCP_SERVICE_ACCOUNT` e
+# `GCP_SERVICE_ACCOUNT_CREDENTIALS`; `adc` usa Application Default Credentials
+# (Workload Identity no GKE) e ignora as chaves, mesmo preenchidas. Valor
+# inválido derruba o boot. Detalhes em `src/config/google_auth.py`.
+GOOGLE_AUTH_MODE = parse_google_auth_mode(
+    getenv_or_action("GOOGLE_AUTH_MODE", action="ignore")
+)
+
+# Obrigatória no modo `key` (cobrada abaixo, junto com
+# `GCP_SERVICE_ACCOUNT_CREDENTIALS`); no `adc` não é lida.
+WORKFLOWS_GCP_SERVICE_ACCOUNT = getenv_or_action(
+    "WORKFLOWS_GCP_SERVICE_ACCOUNT", default="", action="ignore"
+)
 WORKFLOWS_GCS_BUCKET = getenv_or_action("WORKFLOWS_GCS_BUCKET")
 
 GEMINI_API_KEY = getenv_or_action("GEMINI_API_KEY", action="ignore")
@@ -87,8 +101,50 @@ GOOGLE_MAPS_API_KEY = getenv_or_action("GOOGLE_MAPS_API_KEY")
 SHORT_API_URL = getenv_or_action("SHORT_API_URL")
 SHORT_API_TOKEN = getenv_or_action("SHORT_API_TOKEN")
 
+# Obrigatória no modo `key`; no `adc` não é lida.
 GCP_SERVICE_ACCOUNT_CREDENTIALS = getenv_or_action(
-    "GCP_SERVICE_ACCOUNT_CREDENTIALS", action="raise"
+    "GCP_SERVICE_ACCOUNT_CREDENTIALS", default="", action="ignore"
+)
+# Projeto onde rodam os jobs do BigQuery e o cliente do GCS, só no modo `adc`,
+# em que é obrigatória: a credencial do Workload Identity não traz projeto. No
+# modo `key` é ignorada e vale o `project_id` da chave, como sempre foi — assim
+# um rollback do modo que esqueça a variável no manifest não muda nada.
+BIGQUERY_PROJECT_ID = getenv_or_action(
+    "BIGQUERY_PROJECT_ID", default="", action="ignore"
+).strip()
+# Cada modo derruba o import sem as suas variáveis, como as obrigatórias de
+# sempre; o preflight reporta todas de uma vez antes disso.
+if GOOGLE_AUTH_MODE == MODE_KEY:
+    for _nome, _valor in (
+        ("GCP_SERVICE_ACCOUNT_CREDENTIALS", GCP_SERVICE_ACCOUNT_CREDENTIALS),
+        ("WORKFLOWS_GCP_SERVICE_ACCOUNT", WORKFLOWS_GCP_SERVICE_ACCOUNT),
+    ):
+        if not _valor.strip():
+            raise EnvironmentError(
+                f"Environment variable {_nome} is not set "
+                "(obrigatória com GOOGLE_AUTH_MODE=key)."
+            )
+if GOOGLE_AUTH_MODE == MODE_ADC:
+    if not BIGQUERY_PROJECT_ID:
+        raise EnvironmentError(
+            "Environment variable BIGQUERY_PROJECT_ID is not set "
+            "(obrigatória com GOOGLE_AUTH_MODE=adc)."
+        )
+    if GCP_SERVICE_ACCOUNT_CREDENTIALS or WORKFLOWS_GCP_SERVICE_ACCOUNT:
+        logger.info(
+            "GOOGLE_AUTH_MODE=adc: GCP_SERVICE_ACCOUNT_CREDENTIALS e "
+            "WORKFLOWS_GCP_SERVICE_ACCOUNT estão preenchidas, mas são ignoradas."
+        )
+# Onde ficam as tabelas de log (`mcp`, `cor_alerts`, `cor_alerts_queue`, ...).
+# Separado de `BIGQUERY_PROJECT_ID`: o job pode rodar num projeto e gravar em
+# tabela de outro. Os defaults são as tabelas de sempre.
+BIGQUERY_LOGS_PROJECT_ID = (
+    getenv_or_action("BIGQUERY_LOGS_PROJECT_ID", default="", action="ignore").strip()
+    or "rj-iplanrio"
+)
+BIGQUERY_LOGS_DATASET_ID = (
+    getenv_or_action("BIGQUERY_LOGS_DATASET_ID", default="", action="ignore").strip()
+    or "brutos_eai_logs"
 )
 GOOGLE_BIGQUERY_PAGE_SIZE = int(
     getenv_or_action("GOOGLE_BIGQUERY_PAGE_SIZE", default="100")

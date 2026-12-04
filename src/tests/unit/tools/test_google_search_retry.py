@@ -180,6 +180,7 @@ def env_stub():
         TYPESENSE_ACTIVE="false",
         TYPESENSE_HUB_SEARCH_URL="",
         TYPESENSE_PARAMETERS="none",
+        BIGQUERY_LOGS_DATASET_ID="brutos_eai_logs",
     )
 
 

@@ -260,6 +260,7 @@ async def test_search_uses_typesense_then_google_fallback(monkeypatch):
     env_module.TYPESENSE_PARAMETERS = '{"type":"hybrid","per_page":2}'
     env_module.GEMINI_MODEL = "gemini-test"
     env_module.GEMINI_SEARCH_RETRY_ATTEMPTS = 4
+    env_module.BIGQUERY_LOGS_DATASET_ID = "brutos_eai_logs"
     monkeypatch.setitem(sys.modules, "src.config.env", env_module)
     monkeypatch.setitem(
         sys.modules, "src.config", types.SimpleNamespace(env=env_module)

@@ -15,6 +15,7 @@ import uuid
 import time as _time
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import google.auth
 from google.cloud import bigquery
 from google.api_core.exceptions import (
     ClientError,
@@ -51,16 +52,28 @@ def get_bigquery_client() -> bigquery.Client:
     change — so the cached client is always constructed with the latest
     credentials at startup.
 
+    A credencial depende de `GOOGLE_AUTH_MODE` (INFRAVPIA-927): `key` usa a
+    chave de `GCP_SERVICE_ACCOUNT_CREDENTIALS`; `adc` usa
+    `google.auth.default()`, que no GKE é a service account do Workload
+    Identity. O projeto dos jobs é o `project_id` da chave no modo `key`, como
+    sempre foi (`BIGQUERY_PROJECT_ID` é ignorada), e `BIGQUERY_PROJECT_ID` no
+    `adc`.
+
     Returns:
         bigquery.Client: The BigQuery client (singleton for the process lifetime)
     """
-    credentials = get_gcp_credentials(
-        scopes=[
-            "https://www.googleapis.com/auth/drive",
-            "https://www.googleapis.com/auth/cloud-platform",
-        ]
-    )
-    return bigquery.Client(credentials=credentials, project=credentials.project_id)
+    scopes = [
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/cloud-platform",
+    ]
+    # `getattr` com padrão porque os stubs de `env` dos testes são mínimos.
+    if getattr(env, "GOOGLE_AUTH_MODE", "key") == "adc":
+        credentials, _ = google.auth.default(scopes=scopes)
+        project = getattr(env, "BIGQUERY_PROJECT_ID", "") or None
+    else:
+        credentials = get_gcp_credentials(scopes=scopes)
+        project = credentials.project_id
+    return bigquery.Client(credentials=credentials, project=project)
 
 
 def get_gcp_credentials(scopes: List[str] = None) -> service_account.Credentials:
@@ -77,6 +90,21 @@ def get_gcp_credentials(scopes: List[str] = None) -> service_account.Credentials
     if scopes:
         creds = creds.with_scopes(scopes)
     return creds
+
+
+def get_logs_project_id() -> str:
+    """Projeto das tabelas de log (`BIGQUERY_LOGS_PROJECT_ID`).
+
+    Lido na hora da chamada, não no default do parâmetro, para valer o `env`
+    de quem chama (inclusive os stubs dos testes). O default de verdade é o de
+    `src/config/env.py`; o fallback daqui só cobre stub sem o atributo.
+    """
+    return getattr(env, "BIGQUERY_LOGS_PROJECT_ID", "rj-iplanrio")
+
+
+def get_logs_dataset_id() -> str:
+    """Dataset das tabelas de log (`BIGQUERY_LOGS_DATASET_ID`)."""
+    return getattr(env, "BIGQUERY_LOGS_DATASET_ID", "brutos_eai_logs")
 
 
 def get_datetime() -> str:
@@ -998,13 +1026,14 @@ def save_response_in_bq(
     endpoint: str,
     dataset_id: str,
     table_id: str,
-    project_id: str = "rj-iplanrio",
+    project_id: str = None,
     environment: str = None,
     use_batch: bool = False,
 ):
     from src.config.env import ENVIRONMENT
 
     env_value = environment if environment is not None else ENVIRONMENT
+    project_id = project_id or get_logs_project_id()
     table_full_name = f"{project_id}.{dataset_id}.{table_id}"
     logger.info(f"Salvando resposta no BigQuery: {table_full_name}")
     datetime_to_save = get_datetime()
@@ -1052,7 +1081,7 @@ async def save_response_in_bq_background(
             endpoint,
             dataset_id,
             table_id,
-            "rj-iplanrio",
+            get_logs_project_id(),
             environment,
             True,  # use_batch=True
         )
@@ -1093,11 +1122,13 @@ def save_cor_alert_in_bq(
     environment: str,
     bairro_raw: str = None,
     bairro_normalizado: str = None,
-    dataset_id: str = "brutos_eai_logs",
+    dataset_id: str = None,
     table_id: str = "cor_alerts",
-    project_id: str = "rj-iplanrio",
+    project_id: str = None,
     use_batch: bool = False,
 ):
+    project_id = project_id or get_logs_project_id()
+    dataset_id = dataset_id or get_logs_dataset_id()
     table_full_name = f"{project_id}.{dataset_id}.{table_id}"
     logger.info(f"Salvando alerta COR no BigQuery: {table_full_name}")
 
@@ -1157,7 +1188,7 @@ async def save_cor_alert_in_bq_background(
     environment: str,
     bairro_raw: str = None,
     bairro_normalizado: str = None,
-    dataset_id: str = "brutos_eai_logs",
+    dataset_id: str = None,
     table_id: str = "cor_alerts",
 ):
     def _normalize(value: str) -> str:
@@ -1226,7 +1257,7 @@ async def save_cor_alert_in_bq_background(
             final_bairro_normalizado or None,
             dataset_id,
             table_id,
-            "rj-iplanrio",
+            get_logs_project_id(),
             em_lote,
         )
     except Exception:
@@ -1248,11 +1279,13 @@ def save_cor_alert_to_queue(
     environment: str,
     bairro_raw: str = None,
     bairro_normalizado: str = None,
-    dataset_id: str = "brutos_eai_logs",
+    dataset_id: str = None,
     table_id: str = "cor_alerts_queue",
-    project_id: str = "rj-iplanrio",
+    project_id: str = None,
     use_batch: bool = False,
 ):
+    project_id = project_id or get_logs_project_id()
+    dataset_id = dataset_id or get_logs_dataset_id()
     table_full_name = f"{project_id}.{dataset_id}.{table_id}"
     logger.info(f"Salvando alerta COR na fila: {table_full_name}")
 
@@ -1296,7 +1329,7 @@ async def save_cor_alert_to_queue_background(
     environment: str,
     bairro_raw: str = None,
     bairro_normalizado: str = None,
-    dataset_id: str = "brutos_eai_logs",
+    dataset_id: str = None,
     table_id: str = "cor_alerts_queue",
 ):
     try:
@@ -1319,7 +1352,7 @@ async def save_cor_alert_to_queue_background(
             bairro_normalizado,
             dataset_id,
             table_id,
-            "rj-iplanrio",
+            get_logs_project_id(),
             False,  # use_batch=False — entrega imediata para o pipeline Prefect
         )
     except Exception:

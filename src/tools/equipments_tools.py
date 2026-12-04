@@ -6,7 +6,7 @@ from src.tools.equipments.pluscode_service import (
 )
 from src.utils.background import disparar_em_background
 from src.utils.bigquery import save_response_in_bq_background
-from src.config.env import EQUIPMENTS_VALID_THEMES
+from src.config.env import BIGQUERY_LOGS_DATASET_ID, EQUIPMENTS_VALID_THEMES
 
 # Bairros permitidos para pontos de apoio.
 #
@@ -216,7 +216,7 @@ async def get_equipments_categories() -> dict:
         save_response_in_bq_background(
             data=response,
             endpoint="/tools/equipments_categories",
-            dataset_id="brutos_eai_logs",
+            dataset_id=BIGQUERY_LOGS_DATASET_ID,
             table_id="mcp",
         ),
         nome="bq:equipments_categories",
@@ -249,7 +249,7 @@ async def get_equipments(
         save_response_in_bq_background(
             data=response,
             endpoint="/tools/equipments",
-            dataset_id="brutos_eai_logs",
+            dataset_id=BIGQUERY_LOGS_DATASET_ID,
             table_id="mcp",
         ),
         nome="bq:equipments",
@@ -300,7 +300,7 @@ async def get_equipments_instructions(tema: str = "geral") -> List[dict]:
             save_response_in_bq_background(
                 data=response,
                 endpoint="/tools/equipments_instructions",
-                dataset_id="brutos_eai_logs",
+                dataset_id=BIGQUERY_LOGS_DATASET_ID,
                 table_id="mcp",
             ),
             nome="bq:equipments_instructions",
@@ -313,7 +313,7 @@ async def get_equipments_instructions(tema: str = "geral") -> List[dict]:
         save_response_in_bq_background(
             data=response,
             endpoint="/tools/equipments_instructions",
-            dataset_id="brutos_eai_logs",
+            dataset_id=BIGQUERY_LOGS_DATASET_ID,
             table_id="mcp",
         ),
         nome="bq:equipments_instructions",

@@ -136,6 +136,20 @@ async def check_gcp_credentials() -> CheckStatus:
     return CheckStatus.UP
 
 
+async def check_gcp_adc() -> CheckStatus:
+    """Reporta se `google.auth.default()` encontrou credencial (modo `adc`).
+
+    Substitui `check_gcp_credentials` com `GOOGLE_AUTH_MODE=adc`; o nome do
+    check no `/health/detail` é o que diz em que modo o pod está. O veredito
+    vem memoizado do preflight; o executor só cobre o caso de ainda não haver
+    um, já que a descoberta pode ir ao metadata server.
+    """
+    loop = asyncio.get_running_loop()
+    if await loop.run_in_executor(None, preflight.check_google_adc):
+        raise HealthCheckError("credenciais ADC não encontradas")
+    return CheckStatus.UP
+
+
 async def check_data_files() -> CheckStatus:
     """Confirma que os arquivos geográficos seguem presentes e legíveis."""
     errors = preflight.check_data_files()
@@ -275,7 +289,12 @@ def register_default_checks(
     """Registra os checks conforme o ambiente."""
     from src.config import env
 
-    registry.register("gcp_credentials", check_gcp_credentials, timeout_s=1.0)
+    # Um check ou outro conforme `GOOGLE_AUTH_MODE` (INFRAVPIA-927): o nome que
+    # aparece no `/health/detail` é o modo de autenticação do pod.
+    if getattr(env, "GOOGLE_AUTH_MODE", "key") == "adc":
+        registry.register("gcp_adc", check_gcp_adc, timeout_s=1.0)
+    else:
+        registry.register("gcp_credentials", check_gcp_credentials, timeout_s=1.0)
     registry.register("data_files", check_data_files, timeout_s=1.0)
     registry.register("tool_registry", make_tool_registry_check(mcp), timeout_s=1.0)
 

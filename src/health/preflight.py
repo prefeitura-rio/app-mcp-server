@@ -1,9 +1,12 @@
 """Validações de configuração executadas ANTES da aplicação subir.
 
 Este módulo é deliberadamente restrito a verificações determinísticas e
-locais — nada aqui faz I/O de rede. A regra é: se uma nova tentativa não pode
-consertar o problema, ele deve derrubar o processo agora, com a lista
-completa de erros, em vez de virar um 500 na primeira chamada de tool.
+locais — nada aqui faz I/O de rede, com uma exceção: no modo
+`GOOGLE_AUTH_MODE=adc`, `google.auth.default()` consulta o metadata server do
+nó para descobrir a credencial (ver `check_google_adc`). A regra é: se uma
+nova tentativa não pode consertar o problema, ele deve derrubar o processo
+agora, com a lista completa de erros, em vez de virar um 500 na primeira
+chamada de tool.
 
 Falhas de conectividade (Redis fora do ar, BigQuery inacessível) não
 pertencem aqui: são transitórias, e derrubar o pod por causa delas
@@ -25,7 +28,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from src.config import gemini_search
+from src.config import gemini_search, google_auth
 from src.utils.infisical import getenv_or_action
 from src.utils.log import logger
 
@@ -48,7 +51,6 @@ REQUIRED_ENV_VARS: tuple[str, ...] = (
     "DIVIDA_ATIVA_API_URL",
     "ERROR_INTERCEPTOR_TOKEN",
     "ERROR_INTERCEPTOR_URL",
-    "GCP_SERVICE_ACCOUNT_CREDENTIALS",
     "GMAPS_API_TOKEN",
     "GOOGLE_MAPS_API_KEY",
     "GOOGLE_MAPS_API_URL",
@@ -68,15 +70,27 @@ REQUIRED_ENV_VARS: tuple[str, ...] = (
     "WA_IPTU_PUBLIC_KEY",
     "WA_IPTU_TOKEN",
     "WA_IPTU_URL",
-    "WORKFLOWS_GCP_SERVICE_ACCOUNT",
     "WORKFLOWS_GCS_BUCKET",
 )
+
+# Obrigatórias conforme `GOOGLE_AUTH_MODE` (INFRAVPIA-927). Em env.py elas têm
+# default, então ficam fora da lista acima e do teste de sincronia. No modo
+# `adc` as chaves não são exigidas nem validadas, mesmo se preenchidas.
+REQUIRED_ENV_VARS_BY_AUTH_MODE: dict[str, tuple[str, ...]] = {
+    google_auth.MODE_KEY: (
+        "GCP_SERVICE_ACCOUNT_CREDENTIALS",
+        "WORKFLOWS_GCP_SERVICE_ACCOUNT",
+    ),
+    google_auth.MODE_ADC: ("BIGQUERY_PROJECT_ID",),
+}
 
 # Arquivos lidos por src/tools/multi_step_service/workflows/poda_de_arvore.
 REQUIRED_DATA_FILES: tuple[str, ...] = ("bairros.json", "logradouros.json")
 
 # (valor bruto da credencial, veredito) — ver `check_gcp_credentials`.
 _gcp_credentials_verdict: Optional[Tuple[str, Optional[str]]] = None
+# Veredito de `google.auth.default()` — ver `check_google_adc`.
+_google_adc_verdict: Optional[Tuple[Optional[str]]] = None
 
 
 def _get(name: str) -> Optional[str]:
@@ -84,13 +98,39 @@ def _get(name: str) -> Optional[str]:
     return getenv_or_action(name, action="ignore")
 
 
+def get_google_auth_mode() -> Optional[str]:
+    """`GOOGLE_AUTH_MODE` já normalizado, ou `None` se o valor for inválido.
+
+    Inválido é reportado por `check_google_auth_mode`; quem chama aqui só
+    precisa saber se há um modo para seguir.
+    """
+    try:
+        return google_auth.parse_google_auth_mode(_get(google_auth.ENV_NAME))
+    except google_auth.GoogleAuthModeError:
+        return None
+
+
+def check_google_auth_mode() -> Optional[str]:
+    """Valida `GOOGLE_AUTH_MODE` com o mesmo parser do `src.config.env`."""
+    try:
+        google_auth.parse_google_auth_mode(_get(google_auth.ENV_NAME))
+    except google_auth.GoogleAuthModeError as exc:
+        return str(exc)
+    return None
+
+
 def check_required_env() -> List[str]:
     """Retorna TODAS as variáveis obrigatórias ausentes ou vazias.
 
     Diferente do import de `src.config.env`, que aborta na primeira, aqui a
     lista é completa: o operador descobre tudo em um deploy, não em N.
+    As que dependem de `GOOGLE_AUTH_MODE` entram conforme o modo; com modo
+    inválido, só a lista fixa (o erro do modo sai de `check_google_auth_mode`).
     """
-    missing = [name for name in REQUIRED_ENV_VARS if not (_get(name) or "").strip()]
+    required = REQUIRED_ENV_VARS + REQUIRED_ENV_VARS_BY_AUTH_MODE.get(
+        get_google_auth_mode(), ()
+    )
+    missing = [name for name in required if not (_get(name) or "").strip()]
     return [
         f"Variável de ambiente obrigatória ausente ou vazia: {name}" for name in missing
     ]
@@ -111,6 +151,9 @@ def check_gcp_credentials() -> Optional[str]:
     """
     global _gcp_credentials_verdict
 
+    if get_google_auth_mode() != google_auth.MODE_KEY:
+        return None  # no modo `adc` a chave é ignorada; modo inválido já reportado
+
     raw = _get("GCP_SERVICE_ACCOUNT_CREDENTIALS")
     if not raw:
         return None  # já reportado por check_required_env
@@ -124,9 +167,54 @@ def check_gcp_credentials() -> Optional[str]:
 
 
 def reset_gcp_credentials_cache() -> None:
-    """Descarta o veredito memoizado (usado nos testes)."""
-    global _gcp_credentials_verdict
+    """Descarta os vereditos memoizados (usado nos testes)."""
+    global _gcp_credentials_verdict, _google_adc_verdict
     _gcp_credentials_verdict = None
+    _google_adc_verdict = None
+
+
+def check_google_adc() -> Optional[str]:
+    """No modo `adc`, valida que `google.auth.default()` encontra credencial.
+
+    É o par de `check_gcp_credentials` para o Workload Identity: sem
+    credencial descobrível, toda chamada ao BigQuery e ao GCS falharia, e isso
+    não se conserta sozinho. Mesma severidade do caso da chave inválida.
+
+    A descoberta não busca token: confirma que há credencial (no GKE, o
+    metadata server do nó), não que o vínculo da KSA com a service account
+    do GCP dá permissão. Isso fica com o check `bigquery` do `/health/detail`.
+
+    O veredito é memoizado: a descoberta pode ir ao metadata server, e o
+    health check em runtime chama esta função. O ambiente não muda com o pod
+    de pé, então o veredito do boot vale para a vida do processo.
+    """
+    global _google_adc_verdict
+
+    if get_google_auth_mode() != google_auth.MODE_ADC:
+        return None
+
+    if _google_adc_verdict is not None:
+        return _google_adc_verdict[0]
+
+    verdict = _validate_google_adc()
+    _google_adc_verdict = (verdict,)
+    return verdict
+
+
+def _validate_google_adc() -> Optional[str]:
+    # Import tardio: mantém o preflight barato no modo `key`.
+    import google.auth
+
+    try:
+        google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    except Exception as exc:
+        # Só a classe: a mensagem do google-auth pode citar caminhos de
+        # arquivo de credencial, e o token nunca chega a existir aqui.
+        return (
+            "GOOGLE_AUTH_MODE=adc, mas google.auth.default() não encontrou "
+            f"credenciais ({type(exc).__name__})"
+        )
+    return None
 
 
 def _validate_gcp_credentials(raw: str) -> Optional[str]:
@@ -238,7 +326,13 @@ def collect_preflight_errors() -> List[str]:
     errors.extend(check_required_env())
     errors.extend(check_data_files())
     errors.extend(check_gemini_search_config())
-    for check in (check_gcp_credentials, check_valid_tokens, check_redis_url):
+    for check in (
+        check_google_auth_mode,
+        check_gcp_credentials,
+        check_google_adc,
+        check_valid_tokens,
+        check_redis_url,
+    ):
         error = check()
         if error:
             errors.append(error)

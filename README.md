@@ -58,6 +58,26 @@ MCP_STATELESS_HTTP=true
 
 Use `MCP_STATELESS_HTTP=false` apenas como rollback operacional se algum cliente depender explicitamente de sessão MCP stateful. Redis não é necessário para o modo stateless básico; ele só deve ser considerado para resumability/eventos SSE se o servidor passar a usar esse tipo de recurso.
 
+### Autenticação no Google Cloud
+
+BigQuery e o bucket de workflows autenticam pelo modo de `GOOGLE_AUTH_MODE` (detalhes em `src/config/google_auth.py`):
+
+```env
+# `key` (padrão): chaves de service account em base64; `adc`: Application Default Credentials (Workload Identity no GKE)
+GOOGLE_AUTH_MODE=key
+# Chave do BigQuery; obrigatória só no modo `key`
+GCP_SERVICE_ACCOUNT_CREDENTIALS=
+# Chave do bucket de workflows; obrigatória só no modo `key`
+WORKFLOWS_GCP_SERVICE_ACCOUNT=
+# Projeto onde rodam os jobs do BigQuery e o cliente do GCS; obrigatório no modo `adc` e ignorado no `key`, que usa o projeto da chave
+BIGQUERY_PROJECT_ID=
+# Projeto e dataset das tabelas de log (`mcp`, `cor_alerts`, `cor_alerts_queue`)
+BIGQUERY_LOGS_PROJECT_ID=rj-iplanrio
+BIGQUERY_LOGS_DATASET_ID=brutos_eai_logs
+```
+
+Cada modo exige as suas variáveis e ignora as do outro: no `key`, sem uma das chaves o servidor não sobe, e `BIGQUERY_PROJECT_ID` não muda nada; no `adc`, as duas chaves são ignoradas, mesmo preenchidas. No `adc` a signed URL do bucket sai em V4 assinada pelo IAM: a service account precisa de `iam.serviceAccounts.signBlob` sobre si mesma, e a validade máxima é de 7 dias. Fora do GKE, credencial de usuário não assina; use `gcloud auth application-default login --impersonate-service-account=<sa>` (exige `roles/iam.serviceAccountTokenCreator` na service account). O `/health/detail` mostra o modo pelo nome do check: `gcp_credentials` no `key`, `gcp_adc` no `adc`.
+
 
 ### REDIS port-forward
 

@@ -27,6 +27,10 @@ spec:
       labels:
         app: mcp
     spec:
+      # KSA com Workload Identity (INFRAVPIA-927), declarada no fim deste
+      # arquivo. Enquanto `GOOGLE_AUTH_MODE` não for `adc`, o app continua
+      # usando as chaves do Infisical e a KSA não muda nada.
+      serviceAccountName: mcp-server
       # Mesmo racional de espalhamento do prod (ver k8s/prod/resources.yaml):
       # soft constraint porque o node pool compartilhado autoescala com piso
       # de 3 nós entre 4 zonas.
@@ -216,3 +220,14 @@ spec:
       port: 80
       targetPort: 80
   type: ClusterIP
+
+---
+# KSA do Rollout `mcp`, mapeada pelo Workload Identity para a service account do
+# GCP (INFRAVPIA-927). Sem `namespace`, como os demais recursos: vem do destino
+# da Application do ArgoCD (`mcp`).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp-server
+  annotations:
+    iam.gke.io/gcp-service-account: mcp-server@rj-superapp-staging.iam.gserviceaccount.com
