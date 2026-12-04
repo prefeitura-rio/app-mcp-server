@@ -66,6 +66,20 @@ spec:
                   fieldPath: metadata.name
             - name: MCP_STATELESS_HTTP
               value: "true"
+            # Workload Identity (INFRAVPIA-927): credenciais da KSA mcp-server,
+            # sem chave. Estas entradas valem mais que o `envFrom` abaixo, então o
+            # Infisical pode continuar entregando as chaves antigas: no modo `adc`
+            # elas são ignoradas. Rollback: reverter este bloco inteiro.
+            - name: GOOGLE_AUTH_MODE
+              value: "adc"
+            - name: BIGQUERY_PROJECT_ID
+              value: "rj-superapp-staging"
+            - name: BIGQUERY_LOGS_PROJECT_ID
+              value: "rj-superapp-staging"
+            - name: BIGQUERY_LOGS_DATASET_ID
+              value: "mcp_logs"
+            - name: WORKFLOWS_GCS_BUCKET
+              value: "rj-superapp-staging-mcp-workflows"
           envFrom:
             - secretRef:
                 name: mcp-secrets
