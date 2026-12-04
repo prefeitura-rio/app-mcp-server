@@ -8,12 +8,13 @@
 # eleitorais. Sem ela, o filtro é só o eleitoral.
 #
 # Regras do filtro eleitoral:
-# - `whitelist`: expressões regulares do que PODE ser buscado. Vazia = tudo
-#   pode, salvo o que a blacklist vetar. Preenchida = só passa a query que
-#   casar com pelo menos uma expressão.
-# - `blacklist`: termos que VETAM a busca, mesmo que a whitelist tenha deixado
-#   passar. As seções existem só para organizar a revisão; todas valem igual.
-# - Sem nenhuma das duas preenchida, a busca opera normalmente.
+# - `blacklist`: termos que VETAM a busca. As seções existem só para organizar a
+#   revisão; todas valem igual.
+# - Sem blacklist preenchida, a busca opera normalmente.
+# - Não há mais whitelist aqui: a whitelist de temas em regex saiu sem nunca ter
+#   sido preenchida, e a whitelist agora é de domínios das fontes, em
+#   domain_filter.yaml (CHATR-453). Uma chave `whitelist` neste arquivo impede o
+#   pod de subir.
 #
 # Como os termos são comparados:
 # - A query e os termos são normalizados do mesmo jeito: minúsculas, sem
@@ -23,9 +24,6 @@
 #   "lula" barra "vou votar no Lula", mas não "perdi meu celular".
 # - Plural e flexão não são inferidos: "eleição" não cobre "eleições".
 #
-# As expressões da whitelist rodam sobre o texto já normalizado: escreva-as em
-# minúsculas e sem acento.
-#
 # Toda mudança aqui passa por revisão em PR. Nomes de candidatos precisam de
 # validação de negócio: incluir um candidato e esquecer o adversário recria a
 # assimetria que originou este filtro.
@@ -33,8 +31,6 @@
 # Decisões, alternativas descartadas e colisões aceitas:
 # docs/decisions/CHATR-294-filtro-eleitoral.md. Mudou a lista? Atualize o
 # documento e rode src/tests/e2e/filtro_query/run_filtro_query.py --modo offline.
-
-whitelist: []
 
 blacklist:
   # 2º turno de 25/10/2026: Presidente e Governador (AC, AM, DF, ES, RN, TO).
@@ -73,7 +69,7 @@ blacklist:
     - vicentinho
 
   # Grafias quebradas ou trocadas de nomes e termos. Não cobre toda variação
-  # possível: é a parte que a whitelist em regex vai resolver melhor.
+  # possível: grafia nova escapa até ser listada.
   grafias:
     - l u l a
     - lu la

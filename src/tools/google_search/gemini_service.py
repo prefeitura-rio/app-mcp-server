@@ -24,7 +24,9 @@ from datetime import datetime
 from functools import lru_cache
 import httpx
 import random
+import re
 import time
+from collections import Counter
 
 from src.utils.log import logger
 from src.utils.pii import MARCADORES_QUERY
@@ -36,7 +38,22 @@ from opentelemetry import trace
 from src.observability.tracing import traced_stage
 from urllib.parse import urljoin, urlparse
 
-from src.tools.google_search import domain_blacklist as blacklist_de_dominios
+from src.tools.google_search import domain_filter as filtro_de_dominios
+
+# Respostas fixas quando a busca terminou, mas sem fonte que possa chegar ao
+# cidadão. O texto do Gemini é descartado nos dois casos.
+SEM_FONTE_CONFIAVEL_MESSAGE = (
+    "Desculpe, mas não consegui encontrar informações confiáveis sobre este tópico "
+    "em fontes oficiais. Esta consulta pode estar fora do escopo do meu "
+    "conhecimento, que se concentra em serviços municipais do Rio de Janeiro e "
+    "fontes governamentais oficiais."
+)
+FONTES_FORA_DO_ESCOPO_MESSAGE = (
+    "Desculpe, mas as informações encontradas para esta consulta vêm de fontes que "
+    "estão fora do escopo do meu conhecimento. Eu me concentro em fornecer "
+    "informações sobre serviços municipais do Rio de Janeiro usando apenas fontes "
+    "governamentais oficiais e confiáveis."
+)
 
 
 # Códigos 4xx que, apesar de "erro do cliente", são transitórios: 429 é saturação de
@@ -241,15 +258,29 @@ def _registrar_geracao(
     return budget_hit
 
 
-def _fontes_permitidas(chunks: List[Any]) -> List[Any]:
-    """Tira as fontes cujo domínio do grounding está na `domain_blacklist.yaml`
-    (CHATR-314). Fonte sem `web` passa: quem decide é o pós-processamento."""
+def _registrar_bloqueio(
+    bloqueio: filtro_de_dominios.Bloqueio, etapa: str, motivos: Counter
+) -> None:
+    """Loga a fonte barrada e conta o motivo. O domínio de um site não é dado
+    pessoal: o que ficou fora da whitelist é o insumo para revisar a lista."""
+    motivos[bloqueio.motivo] += 1
+    logger.info(
+        f"Fonte bloqueada {etapa} da resolução | motivo={bloqueio.motivo} "
+        f"dominio={bloqueio.dominio}"
+    )
+
+
+def _fontes_permitidas(chunks: List[Any], motivos: Counter) -> List[Any]:
+    """Tira as fontes cujo domínio declarado pelo grounding o filtro de domínios
+    barra (CHATR-314 e CHATR-453). Fonte sem `web` ou sem domínio conhecido passa:
+    quem decide é a conferência depois da resolução."""
+    filtro = filtro_de_dominios.domain_filter
     permitidas = []
     for chunk in chunks:
         web = getattr(chunk, "web", None)
-        motivo = web and blacklist_de_dominios.domain_blacklist.fonte_bloqueada(web)
-        if motivo:
-            logger.info(f"Fonte bloqueada antes da resolução | dominio={motivo}")
+        bloqueio = filtro.fonte_bloqueada(web) if web else None
+        if bloqueio:
+            _registrar_bloqueio(bloqueio, "antes", motivos)
         else:
             permitidas.append(chunk)
     return permitidas
@@ -263,14 +294,19 @@ async def _resolver_urls_no_prazo(chunks: List[Any], deadline_at: float) -> dict
     tempo, a resposta do Gemini não é descartada nem retentada: as fontes saem com a
     URI crua do grounding, o mesmo fallback que `process_link` usa quando um link
     falha.
+
+    Devolve só as fontes que o filtro de domínios aprovou. Toda fonte com `web.uri`
+    que ficou de fora do mapa foi barrada por ele: é por isso que
+    `_trechos_so_de_fontes_barradas` reconhece a fonte barrada pela ausência.
     """
     restante = min(
         URL_RESOLUTION_RESERVE_SECONDS, max(deadline_at - time.monotonic(), 0.0)
     )
     # Fonte de domínio bloqueado nem é resolvida (CHATR-314): sem entrada no mapa,
     # ela não vira citação, nem mesmo como link do Google quando o salto falha.
+    motivos: Counter = Counter()
     total = len(chunks)
-    chunks = _fontes_permitidas(chunks)
+    chunks = _fontes_permitidas(chunks, motivos)
     try:
         # O span fica dentro do `try`: o estouro passa por ele (marcado como erro)
         # antes de virar o fallback abaixo.
@@ -289,23 +325,40 @@ async def _resolver_urls_no_prazo(chunks: List[Any], deadline_at: float) -> dict
         resolved_map = {
             uri: {"url": uri, "error": "prazo esgotado"} for uri in uris if uri
         }
-    # Nos dois caminhos: a blacklist só é conferida de novo aqui.
-    return _fontes_resolvidas(chunks, resolved_map)
+    # Nos dois caminhos: o filtro só é conferido de novo aqui.
+    permitidas = _fontes_resolvidas(chunks, resolved_map, motivos)
+    # Antes e depois da resolução somados. `blocked_count` (acima) segue sendo só o
+    # que saiu antes da resolução, como desde o CHATR-314.
+    _marcar_span(
+        **{
+            "gemini.search.blocked_blacklist_count": motivos[
+                filtro_de_dominios.MOTIVO_BLACKLIST
+            ],
+            "gemini.search.blocked_whitelist_count": motivos[
+                filtro_de_dominios.MOTIVO_WHITELIST
+            ],
+        }
+    )
+    return permitidas
 
 
-def _fontes_resolvidas(chunks: List[Any], resolved_map: dict) -> dict:
-    """Ponto único da blacklist depois da resolução (CHATR-314). Fonte fora do
-    mapa devolvido não vira citação: `get_citations` não confere de novo.
+def _fontes_resolvidas(
+    chunks: List[Any], resolved_map: dict, motivos: Counter | None = None
+) -> dict:
+    """Ponto único do filtro de domínios depois da resolução (CHATR-314 e
+    CHATR-453). Fonte fora do mapa devolvido não vira citação: `get_citations`
+    não confere de novo.
 
     O domínio do grounding pode faltar ou divergir do destino, então o host do
     `Location` é conferido. Quando o salto no Google falha (429, timeout, 5xx,
     prazo esgotado), a fonte ficou com o link do Google, cujo destino não dá para
-    conferir: ela só segue se o grounding declarou um domínio (já aprovado antes
-    da resolução); sem domínio conhecido, é descartada enquanto a blacklist tiver
-    alguma entrada. Era por esse caminho que o link do Google levava a um site
-    bloqueado. A fonte não resolvida que segue ainda pode divergir do destino:
-    `gemini.search.unresolved_count` mede esse resíduo.
+    conferir: vale o domínio que o grounding declarou (já conferido antes da
+    resolução e conferido de novo aqui); sem domínio conhecido, ela é descartada
+    enquanto alguma lista estiver preenchida. Era por esse caminho que o link do
+    Google levava a um site bloqueado. A fonte não resolvida que segue ainda pode
+    divergir do destino: `gemini.search.unresolved_count` mede esse resíduo.
     """
+    motivos = Counter() if motivos is None else motivos
     web_por_uri: Dict[str, Any] = {}
     for chunk in chunks:
         web = getattr(chunk, "web", None)
@@ -313,23 +366,28 @@ def _fontes_resolvidas(chunks: List[Any], resolved_map: dict) -> dict:
         if uri:
             web_por_uri.setdefault(uri, web)
 
-    blacklist = blacklist_de_dominios.domain_blacklist
+    filtro = filtro_de_dominios.domain_filter
     permitidas: dict = {}
     nao_resolvidas = descartadas = 0
     for uri, resolved in resolved_map.items():
-        motivo = _url_bloqueada(resolved["url"])
-        if motivo:
-            logger.info(f"Fonte bloqueada depois da resolução | dominio={motivo}")
-            continue
-        if resolved.get("error") is not None:
-            dominio = blacklist_de_dominios.dominio_da_fonte(web_por_uri.get(uri))
-            if len(blacklist) and not dominio:
+        url = resolved["url"]
+        if _eh_link_do_grounding(url):
+            # Destino desconhecido: o host do link é o do Google, não o do site.
+            dominio = filtro_de_dominios.dominio_da_fonte(web_por_uri.get(uri))
+            if not dominio and filtro.ativo:
                 descartadas += 1
                 logger.info(
                     "Fonte não resolvida e sem domínio conhecido descartada | "
-                    f"erro={resolved['error']}"
+                    f"erro={resolved.get('error')}"
                 )
                 continue
+            bloqueio = filtro.dominio_bloqueado(dominio) if dominio else None
+        else:
+            bloqueio = filtro.url_bloqueada(url)
+        if bloqueio:
+            _registrar_bloqueio(bloqueio, "depois", motivos)
+            continue
+        if resolved.get("error") is not None:
             nao_resolvidas += 1
         permitidas[uri] = resolved
 
@@ -340,6 +398,85 @@ def _fontes_resolvidas(chunks: List[Any], resolved_map: dict) -> dict:
         }
     )
     return permitidas
+
+
+def _trechos_so_de_fontes_barradas(response: Any, fontes_aprovadas: dict) -> list:
+    """Trechos do texto do Gemini cujo suporte só tem fontes que o filtro de
+    domínios barrou (CHATR-453), na ordem em que aparecem.
+
+    Fonte barrada é a que tem `web.uri` e ficou fora do mapa de
+    `_resolver_urls_no_prazo`. Um índice inválido ou um chunk sem `web.uri` não
+    conta como barrado: o trecho com esse suporte fica, porque não há como dizer
+    de onde ele veio. Trecho sem suporte nenhum também fica.
+
+    Devolve os `segment` inteiros; quem corta usa o `text` deles, porque os
+    índices do grounding são em bytes e o texto é cortado em caracteres.
+    """
+    metadata = getattr(response.candidates[0], "grounding_metadata", None)
+    chunks = getattr(metadata, "grounding_chunks", None) or []
+    supports = getattr(metadata, "grounding_supports", None) or []
+
+    def barrado(indice: Any) -> bool:
+        if not isinstance(indice, int) or not 0 <= indice < len(chunks):
+            return False
+        uri = getattr(getattr(chunks[indice], "web", None), "uri", None)
+        return bool(uri) and uri not in fontes_aprovadas
+
+    trechos = []
+    for support in supports:
+        indices = getattr(support, "grounding_chunk_indices", None) or []
+        segment = getattr(support, "segment", None)
+        if segment is not None and indices and all(barrado(i) for i in indices):
+            trechos.append(segment)
+    return trechos
+
+
+# Marcador de citação que `format_text_with_citations` insere (" [3]"): sempre
+# antes de um caractere que não é letra nem dígito. Pode cair dentro de um trecho
+# barrado, porque o índice do grounding é em bytes e o texto com acento fica
+# deslocado.
+_MARCADOR_DE_CITACAO = r"(?: \[\d+\])*"
+_MARCADOR_SOLTO = re.compile(r" \[\d+\]")
+# Linha que sobrou só com o marcador de item de lista; sai com a quebra de linha,
+# para não deixar uma linha em branco no meio da lista.
+_ITEM_VAZIO = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]*(?:\n|\Z)", re.MULTILINE)
+
+
+def _padrao_do_trecho(trecho: str) -> re.Pattern:
+    """Expressão que acha o trecho no texto já com as citações, aceitando
+    marcadores antes de cada caractere que não é letra nem dígito. O marcador
+    logo depois do trecho fica: é de quem vem antes."""
+    partes = [parte for parte in re.split(r"(?=\W)", trecho) if parte]
+    return re.compile(_MARCADOR_DE_CITACAO.join(re.escape(p) for p in partes))
+
+
+def _manter_marcadores(achado: re.Match) -> str:
+    """O trecho barrado não tem citação própria: o marcador que caiu dentro dele
+    é de uma frase aprovada e fica no ponto do corte."""
+    return "".join(_MARCADOR_SOLTO.findall(achado.group(0)))
+
+
+def _sem_trechos(texto: str, trechos: list) -> str | None:
+    """Tira os trechos do texto com citações e arruma o que sobrou. Devolve
+    `None` se algum trecho não foi achado: aí não dá para garantir que o texto
+    barrado saiu."""
+    if not trechos:
+        return texto
+    for segment in trechos:
+        trecho = (getattr(segment, "text", None) or "").strip()
+        if not trecho:
+            return None
+        texto, trocas = _padrao_do_trecho(trecho).subn(
+            _manter_marcadores, texto, count=1
+        )
+        if not trocas:
+            return None
+    texto = _ITEM_VAZIO.sub("", texto)
+    texto = re.sub(r"(?<=\S)[ \t]{2,}", " ", texto)
+    texto = re.sub(r"[ \t]+$", "", texto, flags=re.MULTILINE)
+    texto = re.sub(r"[ \t]+(?=[.,;:!?])", "", texto)
+    texto = re.sub(r"\n{3,}", "\n\n", texto)
+    return texto.strip()
 
 
 class GeminiService:
@@ -671,7 +808,7 @@ class GeminiService:
             logger.warning("Nenhuma fonte confiável encontrada para a consulta")
             return {
                 **base,
-                "text": "Desculpe, mas não consegui encontrar informações confiáveis sobre este tópico em fontes oficiais. Esta consulta pode estar fora do escopo do meu conhecimento, que se concentra em serviços municipais do Rio de Janeiro e fontes governamentais oficiais.",
+                "text": SEM_FONTE_CONFIAVEL_MESSAGE,
                 "sources": [],
                 "web_search_queries": [],
             }
@@ -679,6 +816,7 @@ class GeminiService:
         web_search_queries = (
             getattr(candidate.grounding_metadata, "web_search_queries", None) or []
         )
+        filtro = filtro_de_dominios.domain_filter
         logger.info("Resolvendo URLs das fontes...")
         try:
             resolved_urls_map = await _resolver_urls_no_prazo(
@@ -689,6 +827,13 @@ class GeminiService:
             )
             modified_text = format_text_with_citations(response.text, citations)
             sources_gathered = get_sources_list(citations, modified_text)
+            # Com a whitelist preenchida (CHATR-453), o texto escrito só a partir
+            # de fontes barradas também sai. Vazia, só o link é cortado.
+            trechos_barrados = (
+                _trechos_so_de_fontes_barradas(response, resolved_urls_map)
+                if filtro.whitelist_ativa
+                else []
+            )
         except Exception as exc:
             # A geração já foi aceita: um `grounding_metadata` fora do esperado não
             # derruba a tool (o `grounding_supports = None` de nov/2026 virava
@@ -698,22 +843,54 @@ class GeminiService:
                 f"model={model} erro={type(exc).__name__}: {exc}"
             )
             _marcar_span(**{"gemini.search.citations_failed": True})
+            # Com a whitelist, sem citação não há como separar o texto que veio
+            # de fonte aprovada: o texto do Gemini não sai.
+            texto = SEM_FONTE_CONFIAVEL_MESSAGE if filtro.whitelist_ativa else None
             return {
                 **base,
-                "text": response.text or "",
+                "text": texto or response.text or "",
                 "sources": [],
                 "web_search_queries": web_search_queries,
             }
 
-        # Check if all sources were filtered out by blacklist
-        if not sources_gathered and citations:
-            logger.warning("Todas as fontes encontradas estão na blacklist")
+        # Nenhuma fonte aprovada sobrou. Com a whitelist, vale também sem citação
+        # nenhuma (`grounding_supports` vazio): o texto não tem como ser ligado a
+        # uma fonte aprovada.
+        if not sources_gathered and (citations or filtro.whitelist_ativa):
+            logger.warning("Nenhuma fonte da resposta passou no filtro de domínios")
             return {
                 **base,
-                "text": "Desculpe, mas as informações encontradas para esta consulta vêm de fontes que estão fora do escopo do meu conhecimento. Eu me concentro em fornecer informações sobre serviços municipais do Rio de Janeiro usando apenas fontes governamentais oficiais e confiáveis.",
+                "text": FONTES_FORA_DO_ESCOPO_MESSAGE,
                 "sources": [],
                 "web_search_queries": web_search_queries,
             }
+
+        if trechos_barrados:
+            texto_cortado = _sem_trechos(modified_text, trechos_barrados)
+            _marcar_span(
+                **{
+                    "gemini.search.removed_segments_count": len(trechos_barrados),
+                    "gemini.search.segment_removal_failed": texto_cortado is None,
+                }
+            )
+            if texto_cortado is None:
+                # Falhar fechado: sem achar o trecho, não há garantia de que o
+                # texto de fonte barrada saiu.
+                logger.warning(
+                    "Trecho de fonte barrada não encontrado no texto; resposta "
+                    f"descartada | model={model} trechos={len(trechos_barrados)}"
+                )
+                return {
+                    **base,
+                    "text": FONTES_FORA_DO_ESCOPO_MESSAGE,
+                    "sources": [],
+                    "web_search_queries": web_search_queries,
+                }
+            logger.info(
+                f"Trechos de fontes barradas removidos do texto | "
+                f"trechos={len(trechos_barrados)}"
+            )
+            modified_text = texto_cortado
 
         if meta["retry_attempts"] > 0:
             logger.info(
@@ -1034,9 +1211,9 @@ async def resolve_urls(urls_to_resolve: List[Any]) -> Dict[str, str]:
     Ensures each original URL gets a consistent shortened form while maintaining uniqueness.
 
     Desde o CHATR-314 cada link custa um salto no Google, sem seguir o
-    redirecionamento: o destino sai do `Location` (ver `process_link`). A
-    blacklist não é conferida aqui: é em `_fontes_resolvidas`, que também cobre o
-    fallback do prazo esgotado.
+    redirecionamento: o destino sai do `Location` (ver `process_link`). O
+    filtro de domínios não é conferido aqui: é em `_fontes_resolvidas`, que
+    também cobre o fallback do prazo esgotado.
     """
     # Chunk sem `web.uri` (ex.: `retrieved_context`) não tem o que resolver.
     unique_urls = list(
@@ -1090,15 +1267,6 @@ async def resolve_urls(urls_to_resolve: List[Any]) -> Dict[str, str]:
     return resolved_map
 
 
-def _url_bloqueada(url: str | None) -> str | None:
-    """Entrada da `domain_blacklist.yaml` que bloqueia a URL, ou `None` (CHATR-314).
-
-    Substitui a `LINK_BLACKLIST`, que comparava por trecho de texto: `x.com`
-    barrava `netflix.com`. Agora é domínio igual ou subdomínio.
-    """
-    return blacklist_de_dominios.domain_blacklist.url_bloqueada(url)
-
-
 def get_citations(response, resolved_urls_map):
     """
     Extracts and formats citation information from a Gemini model's response.
@@ -1147,7 +1315,7 @@ def get_citations(response, resolved_urls_map):
 
 def _fonte_da_citacao(chunks, ind, resolved_urls_map) -> Optional[dict]:
     """Fonte do chunk `ind` de um suporte, ou `None` se o índice não existe, o chunk
-    não tem `web.uri` ou a URL não está no mapa (barrada pela blacklist em
+    não tem `web.uri` ou a URL não está no mapa (barrada pelo filtro de domínios em
     `_fontes_resolvidas`)."""
     if not isinstance(ind, int) or not 0 <= ind < len(chunks):
         return None
@@ -1186,7 +1354,7 @@ def format_text_with_citations(text, citations_data):
     for citation in citations_data:
         # A maioria dos segmentos tem um 'index' que podemos usar
         try:
-            # Skip citations with no segments (filtered out by blacklist)
+            # Skip citations with no segments (filtered out by the domain filter)
             if not citation["segments"]:
                 continue
 

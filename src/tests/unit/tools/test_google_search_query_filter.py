@@ -1,7 +1,7 @@
 """Testes do filtro de query da tool `google_search` (CHATR-294 e CHATR-314).
 
-Cobrem a normalização, cada estratégia (blacklist, whitelist, composto, nenhuma,
-sem assunto), a leitura do YAML e o arquivo versionado de verdade: as queries do
+Cobrem a normalização, cada estratégia (blacklist, nenhuma, sem assunto), a
+leitura do YAML e o arquivo versionado de verdade: as queries do
 incidente de 09/10/2026 precisam ser barradas, as mensagens sem assunto também, e
 serviços municipais comuns não.
 """
@@ -104,67 +104,19 @@ def test_blacklist_descarta_termo_vazio(qf):
 
 
 # --------------------------------------------------------------------------------
-# Whitelist
-# --------------------------------------------------------------------------------
-
-
-def test_whitelist_deixa_passar_o_que_casa(qf):
-    filtro = qf.WhitelistFilter([r"\biptu\b", r"\bcadunico\b"])
-
-    assert filtro.check("Segunda via do IPTU").allowed is True
-    assert filtro.check("Como me inscrever no CadÚnico").allowed is True
-
-
-def test_whitelist_barra_o_que_nao_casa(qf):
-    filtro = qf.WhitelistFilter([r"\biptu\b"])
-
-    assert filtro.check("receita de bolo") == qf.FilterDecision(
-        False, "whitelist", None
-    )
-
-
-def test_whitelist_so_enxerga_o_teto_de_caracteres(qf):
-    """Protege contra backtracking de expressão mal escrita em entrada longa."""
-    filtro = qf.WhitelistFilter([r"\biptu\b"])
-    query = "x " * qf.WHITELIST_MAX_CHARS + "iptu"
-
-    assert filtro.check(query).allowed is False
-
-
-def test_whitelist_com_expressao_invalida_falha_no_boot(qf):
-    with pytest.raises(ValueError, match="Expressão inválida"):
-        qf.WhitelistFilter([r"(iptu"])
-
-
-# --------------------------------------------------------------------------------
 # Escolha da estratégia
 # --------------------------------------------------------------------------------
 
 
 def test_sem_listas_opera_normalmente(qf):
-    filtro = qf.build_query_filter([], [""])
+    filtro = qf.build_query_filter([""])
 
     assert isinstance(filtro, qf.AllowAllFilter)
     assert filtro.check("vou votar no lula").allowed is True
 
 
 def test_so_blacklist(qf):
-    assert isinstance(qf.build_query_filter([], ["lula"]), qf.BlacklistFilter)
-
-
-def test_so_whitelist(qf):
-    assert isinstance(qf.build_query_filter([r"iptu"], []), qf.WhitelistFilter)
-
-
-def test_com_as_duas_a_blacklist_veta_o_que_a_whitelist_deixou_passar(qf):
-    filtro = qf.build_query_filter([r"\biptu\b"], ["lula"])
-
-    assert isinstance(filtro, qf.CompositeFilter)
-    assert filtro.check("segunda via do iptu").allowed is True
-    assert filtro.check("o lula vai zerar o iptu?") == qf.FilterDecision(
-        False, "blacklist", "lula"
-    )
-    assert filtro.check("receita de bolo").reason == "whitelist"
+    assert isinstance(qf.build_query_filter(["lula"]), qf.BlacklistFilter)
 
 
 # --------------------------------------------------------------------------------
@@ -174,7 +126,7 @@ def test_com_as_duas_a_blacklist_veta_o_que_a_whitelist_deixou_passar(qf):
 
 @pytest.mark.parametrize(
     "conteudo",
-    ["", "whitelist:\nblacklist:\n", "whitelist: []\nblacklist:\n  termos: []\n"],
+    ["", "blacklist:\n", "blacklist:\n  termos: []\n"],
 )
 def test_yaml_vazio_opera_normalmente(qf, tmp_path, conteudo):
     filtro = qf.load_query_filter(_yaml(tmp_path, conteudo))
@@ -200,7 +152,6 @@ def test_yaml_junta_as_secoes_da_blacklist(qf, tmp_path):
     "conteudo",
     [
         "- lula\n",
-        "whitelist: iptu\n",
         "blacklist: [lula]\n",
         "blacklist:\n  termos: lula\n",
         "blacklist:\n  termos: [1, 2]\n",
@@ -217,6 +168,16 @@ def test_yaml_malformado_falha_no_boot(qf, tmp_path, conteudo):
         qf.load_query_filter(_yaml(tmp_path, conteudo))
 
 
+@pytest.mark.parametrize(
+    "conteudo", ["whitelist: []\n", "whitelist:\n", "whitelist: ['iptu']\n"]
+)
+def test_chave_whitelist_impede_o_boot(qf, tmp_path, conteudo):
+    """A whitelist de temas saiu (CHATR-453): preenchê-la aqui não teria efeito,
+    então o boot falha e aponta para o `domain_filter.yaml`."""
+    with pytest.raises(ValueError, match="domain_filter.yaml"):
+        qf.load_query_filter(_yaml(tmp_path, conteudo))
+
+
 # --------------------------------------------------------------------------------
 # Arquivo versionado
 # --------------------------------------------------------------------------------
@@ -228,7 +189,6 @@ def filtro_real(qf):
 
 
 def test_arquivo_versionado_carrega_e_filtra(qf, filtro_real):
-    """Uma whitelist entrando no arquivo muda o tipo: este teste avisa."""
     assert isinstance(filtro_real.eleitoral, qf.BlacklistFilter)
     assert isinstance(filtro_real.sem_assunto, qf.SemAssuntoFilter)
 
@@ -566,21 +526,8 @@ def test_contexto_vazio_vale_ausente(filtro_composto, contexto):
     assert filtro_composto.check("Sim", contexto).reason == "sem_assunto"
 
 
-def test_com_contexto_a_whitelist_casa_pelo_tema_composto(qf):
-    """A query-fragmento só tem sentido com o contexto: "Documentos" com
-    "matrícula na rede municipal 2027" precisa passar numa whitelist de
-    matrícula, senão toda chamada com query curta seria recusada."""
-    filtro = qf.SearchFilter(eleitoral=qf.WhitelistFilter(["matricula|iptu"]))
-
-    assert filtro.check("Documentos", "matrícula na rede municipal 2027").allowed
-    assert filtro.check("segunda via do iptu", "receita de bolo").allowed
-    assert filtro.check("Documentos", "receita de bolo").reason == "whitelist"
-
-
-def test_com_contexto_a_blacklist_veta_mesmo_com_a_whitelist_casando(qf):
-    filtro = qf.SearchFilter(
-        eleitoral=qf.build_query_filter(whitelist=["matricula"], blacklist=["lula"])
-    )
+def test_com_contexto_a_blacklist_veta_na_query_e_no_contexto(qf):
+    filtro = qf.SearchFilter(eleitoral=qf.build_query_filter(["lula"]))
 
     assert filtro.check("Documentos", "matrícula 2027").allowed is True
     assert filtro.check("Documentos", "matrícula do lula").matched == "lula"
