@@ -1,35 +1,64 @@
-# Blacklist de domínios das fontes da tool `google_search` (CHATR-314).
+# Filtro de domínios das fontes da tool `google_search` (CHATR-314 e CHATR-453).
 #
-# Fonte de um domínio listado aqui não chega ao cidadão: sai das citações e da
-# lista de fontes da resposta. O texto que o Gemini escreveu a partir dela fica
-# (não há `exclude_domains` no Gemini API); só o link é cortado.
+# Duas listas, nesta precedência:
+# - `whitelist`: domínios que PODEM ser fonte. Vazia = toda fonte pode, salvo o
+#   que a blacklist vetar. Preenchida = só fica a fonte de um domínio listado.
+# - `blacklist`: domínios que NUNCA são fonte, mesmo que a whitelist os tenha
+#   deixado passar. Serve para tirar um subdomínio de dentro de um domínio
+#   permitido (`gov.br` na whitelist e a prefeitura de outro município aqui).
+# - Sem nenhuma das duas preenchida, toda fonte passa.
 #
-# Onde é aplicada (src/tools/google_search/gemini_service.py):
-# - no domínio de cada fonte do grounding, antes da resolução: a fonte
-#   bloqueada nem é resolvida;
+# Nas duas listas, as seções existem só para organizar a revisão; todas valem
+# igual.
+#
+# O que acontece com uma fonte barrada (src/tools/google_search/gemini_service.py):
+# - sai das citações e da lista de fontes da resposta;
+# - com a whitelist preenchida, também sai do texto o trecho que o Gemini
+#   escreveu só a partir de fontes barradas (por qualquer das duas listas).
+#   Texto sem fonte nenhuma fica. Se nenhuma fonte aprovada sobrar, a resposta
+#   vira o texto fixo de "fora do escopo";
+# - com a whitelist vazia, só o link é cortado: o texto que o Gemini escreveu a
+#   partir da fonte barrada fica.
+# A Gemini API não restringe a busca por domínio (não há `include_domains` nem
+# `exclude_domains`): o filtro age depois da busca, nas fontes que ela devolveu.
+#
+# Onde as listas são conferidas:
+# - no domínio de cada fonte do grounding, antes da resolução: a fonte barrada
+#   nem é resolvida;
 # - no host do `Location` devolvido pelo Google, depois da resolução;
-# - nas citações e na lista de fontes da resposta.
+# - quando o salto no Google falha, no domínio que o grounding declarou. Fonte
+#   sem domínio conhecido é descartada se alguma lista estiver preenchida.
 #
 # Como os domínios são comparados:
 # - por domínio ou subdomínio: `facebook.com` pega `facebook.com` e
 #   `m.facebook.com`, mas não `notfacebook.com`; `x.com` não pega `netflix.com`;
+#   `rio.gov.br` na whitelist libera `educacao.rio.gov.br`;
 # - sem diferença de caixa, de ponto final ou de `www.` no início;
-# - escreva só o domínio: sem `https://`, sem caminho.
+# - escreva só o domínio: sem `https://`, sem caminho, sem `*.`.
 #
-# Fora desta lista, fixa no código: a página de resultados do Google
+# Fora das listas, fixa no código: a página de resultados do Google
 # (`google.com/search`) nunca é fonte.
 #
-# As seções existem só para organizar a revisão; todas valem igual.
+# A whitelist substitui a whitelist de temas em regex do `query_filter.yaml`
+# (CHATR-294), que nunca foi preenchida. Decisões:
+# docs/decisions/CHATR-453-whitelist-de-dominios.md.
 #
-# Substitui a variável de ambiente LINK_BLACKLIST, que comparava por trecho de
-# texto e ficava no Infisical, fora de revisão. As 135 entradas de produção
-# (26/10/2026) entraram como estavam, menos 7 que a comparação por subdomínio
-# tornou redundantes: g1.globo.com, oglobo.globo.com e extra.globo.com (cobertos
-# por globo.com), band.uol.com.br, bandnewstv.uol.com.br e redetv.uol.com.br
-# (por uol.com.br) e record.r7.com (por r7.com).
+# A blacklist substitui a variável de ambiente LINK_BLACKLIST, que comparava por
+# trecho de texto e ficava no Infisical, fora de revisão. As 135 entradas de
+# produção (26/10/2026) entraram como estavam, menos 7 que a comparação por
+# subdomínio tornou redundantes: g1.globo.com, oglobo.globo.com e
+# extra.globo.com (cobertos por globo.com), band.uol.com.br,
+# bandnewstv.uol.com.br e redetv.uol.com.br (por uol.com.br) e record.r7.com
+# (por r7.com).
 #
 # Toda mudança aqui passa por revisão em PR e vale igual em staging e produção.
-# A lista é lida só na subida do pod: mudar exige uma nova versão da aplicação.
+# O arquivo é lido só na subida do pod: mudar exige uma nova versão da aplicação.
+
+# Formato, igual ao da blacklist:
+#   whitelist:
+#     prefeitura:
+#       - prefeitura.rio
+whitelist: {}
 
 blacklist:
   # Prefeituras de outros municípios do Estado do Rio.
