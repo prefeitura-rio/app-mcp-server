@@ -130,7 +130,7 @@ class Cluster:
         }
         self.events: list[str] = []
         self.patch_attempts = 0
-        self.race = False
+        self.race: str | None = None
 
     def kubectl(self, verb: str, resource: str, *args: str) -> str:
         if verb == "get":
@@ -142,19 +142,26 @@ class Cluster:
             ("--subresource=status", "--type=json", "-p"),
         )
         self.patch_attempts += 1
-        if self.race:
+        if self.race == "resource-version":
             self.rollout["metadata"]["resourceVersion"] = "73"
+        if self.race == "rollout-replaced":
+            self.rollout["metadata"]["resourceVersion"] = "73"
+            self.rollout["status"]["currentPodHash"] = "newhash"
+            self.rollout["status"]["blueGreen"]["previewSelector"] = "newhash"
         ops = json.loads(args[3])
         assert ops[-1] == {"op": "remove", "path": "/status/pauseConditions"}
         assert {op["path"] for op in ops[:-1]} == {
             "/metadata/uid",
             "/metadata/resourceVersion",
             "/status/currentPodHash",
+            "/status/blueGreen/previewSelector",
         }
         for op in ops[:-1]:
-            section, key = op["path"].lstrip("/").split("/")
+            stored = self.rollout
+            for key in op["path"].lstrip("/").split("/"):
+                stored = stored[key]
             assert op["op"] == "test"
-            if self.rollout[section][key] != op["value"]:
+            if stored != op["value"]:
                 raise reload.PromotionRejected("Test precondition failed")
         self.events.append("patched")
         status = self.rollout["status"]
@@ -285,7 +292,8 @@ def test_failed_e2e_leaves_pause_and_active_revision_untouched(
 
 
 @pytest.mark.parametrize(
-    "replacement", ["preview-hash", "rs-uid", "rollout-generation", "container"]
+    "replacement",
+    ["preview-hash", "rs-uid", "rs-template", "rollout-generation", "container"],
 )
 def test_recheck_rejects_replaced_revision_or_tested_container(
     cluster: Cluster, monkeypatch: pytest.MonkeyPatch, replacement: str
@@ -296,6 +304,10 @@ def test_recheck_rejects_replaced_revision_or_tested_container(
             cluster.rollout["status"]["blueGreen"]["previewSelector"] = "newhash"
         if replacement == "rs-uid":
             cluster.resources[PREVIEW_RS]["metadata"]["uid"] = "replacement-rs"
+        if replacement == "rs-template":
+            cluster.resources[PREVIEW_RS]["spec"]["template"]["spec"][
+                "serviceAccountName"
+            ] = "different"
         if replacement == "rollout-generation":
             cluster.rollout["metadata"]["generation"] = 5
             cluster.rollout["status"]["observedGeneration"] = "5"
@@ -312,8 +324,11 @@ def test_recheck_rejects_replaced_revision_or_tested_container(
     assert cluster.patch_attempts == 0
 
 
-def test_status_patch_refuses_race_without_retry_or_abort(cluster: Cluster) -> None:
-    cluster.race = True
+@pytest.mark.parametrize("race", ["resource-version", "rollout-replaced"])
+def test_status_patch_refuses_race_without_retry_or_abort(
+    cluster: Cluster, race: str
+) -> None:
+    cluster.race = race
 
     with pytest.raises(reload.PromotionRejected):
         reload.promote_reload(HASH)

@@ -239,6 +239,11 @@ def promote_reload(expected_hash: str) -> None:
             "value": current.resource_version,
         },
         {"op": "test", "path": "/status/currentPodHash", "value": expected_hash},
+        {
+            "op": "test",
+            "path": "/status/blueGreen/previewSelector",
+            "value": expected_hash,
+        },
         {"op": "remove", "path": "/status/pauseConditions"},
     ]
     kubectl(
