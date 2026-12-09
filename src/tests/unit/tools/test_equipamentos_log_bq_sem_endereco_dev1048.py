@@ -152,10 +152,15 @@ def test_registro_de_sucesso_tem_so_categorias_bairro_quantidade_e_ids():
     _sem_dado_do_cidadao(json.dumps(registro, ensure_ascii=False))
 
 
-def test_registro_de_falha_mantem_error_e_message_sem_o_endereco():
+def test_registro_de_falha_leva_o_error_e_nunca_o_message():
+    """`message` é o texto da exceção, e o da espera do single-flight carrega a
+    chave de cache inteira, com o `plus8` do cidadão."""
     response = {
         "error": "Consulta ao BigQuery excedeu o tempo limite",
-        "message": "BigQuery query execution timed out after 30s",
+        "message": (
+            "BigQuery single-flight wait timed out for key "
+            f"bq_cache:equipments:cats=CRAS:plus8={PLUS8}:sql=0a1b2c3d"
+        ),
     }
 
     registro = montar_registro_de_log(response, ["CRAS"])
@@ -164,8 +169,8 @@ def test_registro_de_falha_mantem_error_e_message_sem_o_endereco():
         "inputs": {"categories": ["CRAS"]},
         "bairro": None,
         "error": "Consulta ao BigQuery excedeu o tempo limite",
-        "message": "BigQuery query execution timed out after 30s",
     }
+    _sem_dado_do_cidadao(json.dumps(registro, ensure_ascii=False))
 
 
 def test_registro_sem_equipamentos_diz_zero_e_lista_vazia():
@@ -254,6 +259,19 @@ def test_categoria_com_texto_do_cidadao_sai_redigida():
     corpo = json.dumps(categorias, ensure_ascii=False)
     for trecho in ("Quimera", "Inventada", "9182", "cidadao.sintetico", "invalid"):
         assert trecho not in corpo
+
+
+def test_categoria_comprida_sai_cortada():
+    """Texto que o agente copiou da conversa não vai inteiro ao log."""
+    narrativa = "minha vizinha idosa mora sozinha " * 20
+
+    registro = montar_registro_de_log(_response_de_sucesso(), ["CRAS", narrativa])
+
+    comprida = max(registro["inputs"]["categories"], key=len)
+    assert comprida.startswith(narrativa[:64])
+    assert len(comprida) < 100
+    assert narrativa[:200] not in comprida
+    assert "CRAS" in registro["inputs"]["categories"]
 
 
 def test_categorias_saem_ordenadas_e_sem_depender_da_ordem_do_set():
@@ -392,11 +410,79 @@ async def test_falha_do_bigquery_continua_gravada_sem_o_endereco(bq):
     assert "error" in resposta
     ((_, linha),) = bq.de_equipments()
     data = json.loads(linha["data"])
-    assert data["error"] == "Consulta ao BigQuery excedeu o tempo limite"
-    assert data["message"] == "BigQuery query execution timed out"
-    assert data["inputs"] == {"categories": ["CRAS"]}
-    assert data["bairro"] is None
+    assert data == {
+        "inputs": {"categories": ["CRAS"]},
+        "bairro": None,
+        "error": "Consulta ao BigQuery excedeu o tempo limite",
+    }
     _sem_dado_do_cidadao(linha["data"])
+
+
+@pytest.mark.asyncio
+async def test_espera_do_single_flight_nao_grava_o_plus8_da_chave_de_cache(
+    bq, monkeypatch
+):
+    """Duas buscas da mesma região e das mesmas categorias ao mesmo tempo: a
+    segunda espera a primeira e, se o prazo acaba, o `BigQueryTimeoutError` leva
+    a chave de cache (`...:plus8=<plus8>:...`) no texto. O caminho de leitura é o
+    real; só o cache e a execução da query ficam trocados."""
+    monkeypatch.setattr(
+        pluscode_service, "get_bigquery_result", bigquery.get_bigquery_result
+    )
+    monkeypatch.setattr(bigquery.env, "BIGQUERY_TIMEOUT_SECONDS", 0.1, raising=False)
+    monkeypatch.setattr(bigquery.env, "BIGQUERY_CACHE_TTL_SECONDS", 3600, raising=False)
+
+    async def sem_cache(*_args, **_kwargs):
+        return bigquery._CACHE_MISS
+
+    async def nao_grava_cache(*_args, **_kwargs):
+        return None
+
+    async def query_lenta(*_args, **_kwargs):
+        await asyncio.sleep(0.4)
+        return bigquery._QueryOutcome(_linhas_de_equipamento(), True)
+
+    monkeypatch.setattr(bigquery, "_cache_read", sem_cache)
+    monkeypatch.setattr(bigquery, "_cache_write", nao_grava_cache)
+    monkeypatch.setattr(bigquery, "_run_query_com_timeout", query_lenta)
+
+    # Espiona o `response` que chega ao log, para provar que o vetor existiu.
+    responses = []
+
+    def espiar(response, categories=None):
+        responses.append(response)
+        return montar_registro_de_log(response, categories)
+
+    monkeypatch.setattr(equipments_tools, "montar_registro_de_log", espiar)
+
+    primeira = asyncio.create_task(
+        equipments_tools.get_equipments_with_instructions(
+            address=ENDERECO, categories=["CRAS"]
+        )
+    )
+    await asyncio.sleep(0.02)  # a primeira já segura a chave
+    await equipments_tools.get_equipments_with_instructions(
+        address=ENDERECO, categories=["CRAS"]
+    )
+    await primeira
+    await bq.esperar_gravacao()
+
+    # A espera estourou de verdade, e o texto da exceção leva a chave com o plus8...
+    mensagens = [r["message"] for r in responses if "message" in r]
+    assert len(mensagens) == 1
+    assert "single-flight wait timed out" in mensagens[0]
+    assert f"plus8={PLUS8}" in mensagens[0]
+    # ...mas as duas linhas gravadas, a da espera e a da busca, estão limpas.
+    linhas = bq.de_equipments()
+    assert len(linhas) == 2
+    erros = []
+    for _, linha in linhas:
+        _sem_dado_do_cidadao(linha["data"])
+        data = json.loads(linha["data"])
+        assert "message" not in data
+        if "error" in data:
+            erros.append(data["error"])
+    assert erros == ["Consulta ao BigQuery excedeu o tempo limite"]
 
 
 @pytest.mark.asyncio

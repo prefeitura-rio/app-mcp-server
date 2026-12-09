@@ -19,14 +19,20 @@ O que fica, e para quê:
 
 - `inputs.categories`: o filtro da busca, para saber o que se procura. Vem do
   agente, que pode ter copiado a fala do cidadão, então passa por
-  `redigir_query` (as categorias de verdade, como `CRAS` e `PONTOS_DE_APOIO`,
-  atravessam intactas);
+  `redigir_query` e por um teto de tamanho (as categorias de verdade, como `CRAS`
+  e `PONTOS_DE_APOIO`, atravessam intactas). Não é validada contra o catálogo: a
+  busca já devolve vazio para categoria que não existe, e o catálogo está no
+  BigQuery;
 - `bairro`: o bairro normalizado, que a tool já usa para decidir os pontos de
   apoio; nível de bairro não localiza ninguém;
 - `quantidade` e `ids_equipamentos`: o que foi devolvido, por `id_equipamento`
   (cadastro público), sem as colunas de cada linha;
-- `error` e `message`, só quando a busca falhou: o texto que a tool já devolve ao
-  agente, que não leva o endereço (DEV-411).
+- `error`, só quando a busca falhou: o rótulo fixo da tool ("Consulta ao BigQuery
+  excedeu o tempo limite", "Erro no request do bigquery"...), que separa prazo,
+  falha conhecida e falha inesperada. O `message` fica de fora: é o `str` da
+  exceção, texto livre, e o da espera do single-flight do BigQuery leva a chave
+  de cache inteira (`...:plus8=<plus8>:...`), ou seja, a célula do cidadão. O
+  detalhe da falha segue nos logs da aplicação.
 
 As linhas já gravadas antes desta mudança não são tocadas aqui: retenção e
 expurgo são decisão de quem responde pelos dados.
@@ -34,16 +40,20 @@ expurgo são decisão de quem responde pelos dados.
 
 from typing import Any, Iterable, Optional
 
-from src.utils.pii import redigir_query
+from src.utils.pii import redigir_query, truncar
+
+# Teto de cada categoria no log. As de verdade têm até ~20 caracteres (`PONTOS_DE_APOIO`,
+# `EQUIPE DA FAMILIA`); o que passar disso é texto que o agente copiou da conversa.
+_LIMITE_DA_CATEGORIA = 64
 
 
 def _categorias_para_log(categories: Optional[Iterable[Any]]) -> list[str]:
-    """Categorias redigidas e em ordem estável (a busca as deduplica num `set`,
-    cuja ordem muda de processo para processo)."""
+    """Categorias redigidas, com teto de tamanho e em ordem estável (a busca as
+    deduplica num `set`, cuja ordem muda de processo para processo)."""
     registradas = []
     for categoria in categories or ():
         texto, _tipos = redigir_query(str(categoria))
-        registradas.append(texto)
+        registradas.append(truncar(texto, _LIMITE_DA_CATEGORIA))
     return sorted(registradas)
 
 
@@ -69,9 +79,9 @@ def montar_registro_de_log(
         categories: as categorias da busca.
 
     Returns:
-        Dict só com `inputs.categories`, `bairro`, `quantidade`,
-        `ids_equipamentos` (quando a busca devolveu uma lista) e `error` e
-        `message` (quando falhou).
+        Dict só com `inputs.categories`, `bairro`, `quantidade` e
+        `ids_equipamentos` (quando a busca devolveu uma lista) e `error`
+        (quando falhou).
     """
     coords = response.get("coords")
     bairro = coords.get("bairro_normalizado") if isinstance(coords, dict) else None
@@ -88,6 +98,5 @@ def montar_registro_de_log(
 
     if "error" in response:
         registro["error"] = response["error"]
-        registro["message"] = response.get("message")
 
     return registro
