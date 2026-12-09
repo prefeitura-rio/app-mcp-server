@@ -31,7 +31,6 @@ import pytest
 
 from src.tools import equipments_tools
 from src.tools.equipments import pluscode_service
-from src.tools.equipments.pluscode_service import GeocodingError
 from src.tools.equipments.registro_log import montar_registro_de_log
 from src.utils import bigquery
 from src.utils.bigquery import BigQueryTimeoutError
@@ -505,13 +504,14 @@ async def test_busca_sem_resultado_grava_quantidade_zero(bq):
 
 @pytest.mark.asyncio
 async def test_endereco_nao_geocodificado_nao_grava_linha(bq):
-    """Sem coordenadas a tool levanta antes do log, como sempre foi."""
+    """Sem coordenadas não há busca nem log: a tool devolve o erro de endereço
+    não encontrado (DEV-1047) e nada chega ao buffer do BigQuery."""
     bq.configurar(geocodificacao=(None, None))
 
-    with pytest.raises(GeocodingError):
-        await equipments_tools.get_equipments_with_instructions(
-            address=ENDERECO, categories=["CRAS"]
-        )
+    resposta = await equipments_tools.get_equipments_with_instructions(
+        address=ENDERECO, categories=["CRAS"]
+    )
     await bq.esperar_gravacao()
 
+    assert resposta["error"][0]["error"] == "Nenhum equipamento encontrado"
     assert bq.de_equipments() == []

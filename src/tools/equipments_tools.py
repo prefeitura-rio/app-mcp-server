@@ -1,5 +1,6 @@
 from typing import Optional, List
 from src.tools.equipments.pluscode_service import (
+    GeocodingError,
     get_category_equipments,
     get_tematic_instructions_for_equipments,
     get_pluscode_coords_equipments,
@@ -225,9 +226,36 @@ async def get_equipments_categories() -> dict:
     return response
 
 
+def _nenhum_equipamento_encontrado() -> List[dict]:
+    """Erro que a busca devolve quando não há equipamento para o endereço.
+
+    Cobre o endereço que não virou coordenada (em branco, não reconhecido ou só
+    da cidade) e a consulta sem linhas. Função, e não constante de módulo, para
+    que ninguém mutile o dict entregue a um chamador anterior.
+    """
+    return [
+        {
+            "error": "Nenhum equipamento encontrado",
+            "message": (
+                "Sempre utilize a tool `equipments_instructions` antes de chamar a tool "
+                "`equipments_by_address`. Assim, você poderá conferir instruções sobre os "
+                "equipamentos disponíveis, regras de uso e categorias permitidas. "
+                "Adicionalmente, verifique se o endereço fornecido é válido e completo. "
+                "Exemplo: 'Rua <NOME DA RUA>, <NUMERO> - <BAIRRO>, <CIDADE> - <ESTADO>'. "
+                "Caso o endereço não esteja completo, confirme com o usuário os detalhes "
+                "faltantes."
+            ),
+        }
+    ]
+
+
 async def get_equipments(
     address: str, categories: Optional[List[str]] = None
 ) -> List[dict]:
+    # Texto em branco não é endereço: nem geocodifica, nem consulta o BigQuery.
+    if not address or not address.strip():
+        return _nenhum_equipamento_encontrado()
+
     if categories is None:
         categories = []
 
@@ -243,9 +271,16 @@ async def get_equipments(
     if categories:
         categories = list(set(categories))
 
-    response = await get_pluscode_coords_equipments(
-        address=address, categories=categories
-    )
+    try:
+        response = await get_pluscode_coords_equipments(
+            address=address, categories=categories
+        )
+    except GeocodingError:
+        # O endereço não virou coordenada (o geocodificador não achou nada ou só
+        # resolveu a cidade). Sem ponto, não há "mais próximo": é o mesmo desfecho
+        # de endereço não encontrado, e não uma exceção que estoura o tool call
+        # (DEV-1047). A falha já foi reportada pelo `@interceptor` da função.
+        return _nenhum_equipamento_encontrado()
     # O `response` leva o endereço digitado, o endereço formatado, a coordenada e o
     # `plus8` do cidadão: o log recebe só o que `montar_registro_de_log` permite
     # (DEV-1048). `response` segue inteiro para quem chama.
@@ -262,20 +297,7 @@ async def get_equipments(
     if response.get("data", None):
         return response["data"]
     else:
-        return [
-            {
-                "error": "Nenhum equipamento encontrado",
-                "message": (
-                    "Sempre utilize a tool `equipments_instructions` antes de chamar a tool "
-                    "`equipments_by_address`. Assim, você poderá conferir instruções sobre os "
-                    "equipamentos disponíveis, regras de uso e categorias permitidas. "
-                    "Adicionalmente, verifique se o endereço fornecido é válido e completo. "
-                    "Exemplo: 'Rua <NOME DA RUA>, <NUMERO> - <BAIRRO>, <CIDADE> - <ESTADO>'. "
-                    "Caso o endereço não esteja completo, confirme com o usuário os detalhes "
-                    "faltantes."
-                ),
-            }
-        ]
+        return _nenhum_equipamento_encontrado()
 
 
 async def get_equipments_instructions(tema: str = "geral") -> List[dict]:
