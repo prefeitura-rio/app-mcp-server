@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import json
 import os
 import socket
@@ -336,7 +337,7 @@ def request_consulta_with_upstream_retry(payload, token: str, label: str):
     raise AssertionError("unreachable: EXTERNAL_API_MAX_ATTEMPTS >= 1")
 
 
-def run_consulta_happy_path() -> None:
+def run_consulta_happy_path(*, require_success: bool = False) -> None:
     info("Running authenticated consulta_debitos happy path")
     auth_token = get_auth_token()
     status, raw, parsed, transient, attempts = request_consulta_with_upstream_retry(
@@ -345,6 +346,11 @@ def run_consulta_happy_path() -> None:
         "consulta_debitos happy path",
     )
     if transient is not None:
+        if require_success:
+            fail(
+                "consulta_debitos happy path: PGM unavailable after retries",
+                {"upstream_failure": transient, "attempts": attempts},
+            )
         info(
             "consulta_debitos happy path: SKIPPED - PGM "
             f"'{transient}' in {attempts} attempt(s). If it repeats, check the "
@@ -398,7 +404,7 @@ def run_consulta_invalid_input_check() -> None:
         )
 
 
-def run_emitir_guia_minimal_payload_checks() -> None:
+def run_emitir_guia_minimal_payload_checks(*, require_rejection: bool = False) -> None:
     info("Checking guia endpoints with minimal payload")
     auth_token = get_auth_token()
     for route in ("/emitir_guia", "/emitir_guia_regularizacao"):
@@ -408,6 +414,11 @@ def run_emitir_guia_minimal_payload_checks() -> None:
         if "api_resposta_sucesso" not in parsed:
             fail(
                 f"{route} minimal payload: missing api_resposta_sucesso",
+                response_summary(status, raw, parsed),
+            )
+        if require_rejection and parsed["api_resposta_sucesso"] is not False:
+            fail(
+                f"{route}: expected invalid input rejection",
                 response_summary(status, raw, parsed),
             )
 
@@ -518,16 +529,30 @@ def run_emitir_guia_happy_paths() -> None:
         )
 
 
-def main() -> None:
+def main(*, reload_check: bool = False) -> None:
     print(f"Running preview E2E checks against: {BASE_URL}")
     run_health_check()
     require_authenticated_env()
-    run_consulta_happy_path()
+    if reload_check:
+        status, raw, parsed = request_json(
+            "/consulta_debitos", payload=build_consulta_payload(valid=False)
+        )
+        require_status(
+            status, 401, "consulta_debitos without authentication", raw, parsed
+        )
+    run_consulta_happy_path(require_success=reload_check)
     run_consulta_invalid_input_check()
-    run_emitir_guia_minimal_payload_checks()
-    run_emitir_guia_happy_paths()
+    run_emitir_guia_minimal_payload_checks(require_rejection=reload_check)
+    if not reload_check:
+        run_emitir_guia_happy_paths()
     print("Preview E2E checks passed.")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Run the staging preview E2E gate")
+    parser.add_argument(
+        "--reload",
+        action="store_true",
+        help="Require a successful read-only consultation and never issue guides",
+    )
+    main(reload_check=parser.parse_args().reload)

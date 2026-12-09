@@ -445,6 +445,62 @@ def test_consulta_sucesso_nao_e_repetido(consulta, monkeypatch, sleeps):
     assert sleeps == []
 
 
+def test_recarga_exercita_contratos_sem_emitir_guia(consulta, monkeypatch):
+    erro_entrada = {"api_resposta_sucesso": False, "api_descricao_erro": "inválido"}
+    respostas = iter(
+        [
+            (401, {}),
+            (200, CONSULTA_SUCESSO),
+            (200, erro_entrada),
+            (200, erro_entrada),
+            (200, erro_entrada),
+        ]
+    )
+    chamadas = []
+
+    def post(path, payload=None, token=None, timeout=None):
+        chamadas.append((path, payload, token))
+        status, corpo = next(respostas)
+        return status, json.dumps(corpo), corpo
+
+    monkeypatch.setattr(consulta, "request_text", lambda path: (200, "OK"))
+    monkeypatch.setattr(consulta, "post_json", post)
+
+    consulta.main(reload_check=True)
+
+    assert chamadas == [
+        (
+            "/consulta_debitos",
+            {"consulta_debitos": "cpfCnpj", "cpfCnpj": "sem-digitos"},
+            None,
+        ),
+        (
+            "/consulta_debitos",
+            {"consulta_debitos": "cpfCnpj", "cpfCnpj": "00000000000"},
+            "token-sintetico",
+        ),
+        (
+            "/consulta_debitos",
+            {"consulta_debitos": "cpfCnpj", "cpfCnpj": "sem-digitos"},
+            "token-sintetico",
+        ),
+        ("/emitir_guia", {}, "token-sintetico"),
+        ("/emitir_guia_regularizacao", {}, "token-sintetico"),
+    ]
+
+
+def test_recarga_reprova_com_pgm_indisponivel_apos_tentativas(
+    consulta, monkeypatch, sleeps
+):
+    rotas = responder_post(consulta, monkeypatch, [(200, INDISPONIVEL)] * 3)
+
+    with pytest.raises(SystemExit) as excinfo:
+        consulta.run_consulta_happy_path(require_success=True)
+
+    assert excinfo.value.code == 1
+    assert rotas == ["/consulta_debitos"] * 3
+
+
 def test_consulta_conexao_recusada_reprova_sem_nova_tentativa(
     consulta, monkeypatch, sleeps, capsys
 ):
