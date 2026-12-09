@@ -49,6 +49,39 @@ NEIGHBORHOOD_ALIASES: Mapping[str, str] = MappingProxyType(
 )
 
 
+# Tipos de resultado do Google Maps que só localizam uma área maior que o bairro
+# (a cidade, o estado ou o país). O texto vai à consulta com `, Rio de Janeiro,
+# RJ` acrescentado, então um endereço que o Google não reconhece (texto sem rua
+# nem bairro) volta como `status == "OK"` com o resultado da própria cidade: um
+# ponto no Centro que o alerta gravaria como a localização do cidadão, e de onde
+# o reverse geocode ainda tiraria um bairro (DEV-1047, DEV-1051). Bairro vem como
+# `sublocality`/`neighborhood` e rua como `route`/`street_address`: nenhum deles
+# cabe aqui. Fonte única da regra: a busca de equipamentos
+# (`src/tools/equipments/utils.py`) importa daqui.
+_TIPOS_SO_DA_CIDADE: frozenset[str] = frozenset(
+    {
+        "locality",
+        "political",
+        "colloquial_area",
+        "country",
+        "administrative_area_level_1",
+        "administrative_area_level_2",
+    }
+)
+
+
+def _resultado_so_da_cidade(result: Mapping[str, Any]) -> bool:
+    """O resultado do Google resolve só a cidade (ou algo maior), sem rua nem bairro.
+
+    Resultado sem `types` não se classifica e segue como válido: a decisão só
+    recusa o que o Google disse, explicitamente, ser da cidade para cima.
+    """
+    tipos = result.get("types")
+    if not isinstance(tipos, list) or not tipos:
+        return False
+    return all(tipo in _TIPOS_SO_DA_CIDADE for tipo in tipos)
+
+
 def _normalize_text(value: str) -> str:
     """Normalize text for consistent string comparison."""
     if not value:
@@ -175,8 +208,15 @@ async def get_coordinates_google(address: str) -> dict:
         address: Address to geocode
 
     Returns:
-        Dictionary with lat, lng, and provider, or empty dict if failed
+        Dictionary with lat, lng, and provider, or empty dict if failed or if
+        Google resolves only the city (no street or neighborhood): the city
+        point is not where the citizen is (DEV-1051).
     """
+    # Texto em branco não é endereço: sem este corte, a consulta seria só
+    # `, Rio de Janeiro, RJ`, que o Google resolve para o ponto da cidade.
+    if not address or not address.strip():
+        return {}
+
     try:
         full_address = f"{address}, Rio de Janeiro, RJ"
         params = {"address": full_address, "key": GOOGLE_MAPS_API_KEY}
@@ -198,6 +238,14 @@ async def get_coordinates_google(address: str) -> dict:
 
         if data["status"] == "OK":
             first_result = data["results"][0]
+            if _resultado_so_da_cidade(first_result):
+                # Sem coordenada, o alerta segue com o texto do cidadão e sem
+                # localização, como quando o Google não responde. Nada do
+                # endereço no log (DEV-340).
+                logger.info(
+                    "Geocode do alerta resolveu só a cidade: sem coordenada nem bairro"
+                )
+                return {}
             location = first_result["geometry"]["location"]
             bairro_raw = _extract_google_neighborhood(first_result)
             return {
