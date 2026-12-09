@@ -4,6 +4,7 @@ from src.tools.equipments.pluscode_service import (
     get_tematic_instructions_for_equipments,
     get_pluscode_coords_equipments,
 )
+from src.tools.equipments.registro_log import montar_registro_de_log
 from src.utils.background import disparar_em_background
 from src.utils.bigquery import save_response_in_bq_background
 from src.config.env import BIGQUERY_LOGS_DATASET_ID, EQUIPMENTS_VALID_THEMES
@@ -245,9 +246,12 @@ async def get_equipments(
     response = await get_pluscode_coords_equipments(
         address=address, categories=categories
     )
+    # O `response` leva o endereço digitado, o endereço formatado, a coordenada e o
+    # `plus8` do cidadão: o log recebe só o que `montar_registro_de_log` permite
+    # (DEV-1048). `response` segue inteiro para quem chama.
     disparar_em_background(
         save_response_in_bq_background(
-            data=response,
+            data=montar_registro_de_log(response, categories),
             endpoint="/tools/equipments",
             dataset_id=BIGQUERY_LOGS_DATASET_ID,
             table_id="mcp",
