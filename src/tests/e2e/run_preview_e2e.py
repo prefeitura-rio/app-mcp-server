@@ -2,12 +2,16 @@
 import argparse
 import json
 import os
+import re
 import socket
 import sys
 import time
 import unicodedata
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
+from email.message import Message
+from http.client import HTTPResponse
 
 
 BASE_URL = os.environ.get("PREVIEW_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
@@ -56,6 +60,29 @@ SKIPPABLE_UPSTREAM_FAILURES = frozenset({"sem_registros", "indisponivel"})
 # Persistindo, o happy path vira SKIP explícito. Conexão recusada (o preview
 # caiu), HTTP diferente de 200, erro genérico e qualquer outro erro reprovam.
 CONSULTA_TRANSIENT_FAILURES = frozenset({"timeout", "indisponivel"})
+RELOAD_HTTP: ContextVar[urllib.request.OpenerDirector | None] = ContextVar(
+    "RELOAD_HTTP", default=None
+)
+
+
+class RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: HTTPResponse,
+        code: int,
+        msg: str,
+        headers: Message,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def _open(request: urllib.request.Request, timeout: int) -> HTTPResponse:
+    opener = RELOAD_HTTP.get()
+    if opener is not None:
+        return opener.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 class TransportFailure(Exception):
@@ -190,10 +217,13 @@ def post_json(
 
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(request, timeout) as response:
             raw = response.read().decode("utf-8")
             return response.status, raw, parse_json(raw)
     except urllib.error.HTTPError as exc:
+        if RELOAD_HTTP.get() is not None and 300 <= exc.code < 400:
+            with exc:
+                return exc.code, "", None
         raw = exc.read().decode("utf-8")
         return exc.code, raw, parse_json(raw)
     except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
@@ -217,10 +247,13 @@ def request_text(path: str, timeout: int = DEFAULT_GET_TIMEOUT):
     url = f"{BASE_URL}{path}"
     request = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(request, timeout) as response:
             raw = response.read().decode("utf-8")
             return response.status, raw
     except urllib.error.HTTPError as exc:
+        if RELOAD_HTTP.get() is not None and 300 <= exc.code < 400:
+            with exc:
+                return exc.code, ""
         raw = exc.read().decode("utf-8")
         return exc.code, raw
     except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
@@ -408,6 +441,9 @@ def run_emitir_guia_minimal_payload_checks(*, require_rejection: bool = False) -
     info("Checking guia endpoints with minimal payload")
     auth_token = get_auth_token()
     for route in ("/emitir_guia", "/emitir_guia_regularizacao"):
+        if require_rejection:
+            # Só a v2 garante a rejeição de seleção vazia antes de chamar a PGM.
+            route = f"/v2{route}"
         status, raw, parsed = request_json(route, payload={}, token=auth_token)
         require_status(status, 200, f"{route} invalid payload", raw, parsed)
         require_json_object(parsed, f"{route} minimal payload", raw)
@@ -529,7 +565,7 @@ def run_emitir_guia_happy_paths() -> None:
         )
 
 
-def main(*, reload_check: bool = False) -> None:
+def _run_checks(*, reload_check: bool) -> None:
     print(f"Running preview E2E checks against: {BASE_URL}")
     run_health_check()
     require_authenticated_env()
@@ -546,6 +582,23 @@ def main(*, reload_check: bool = False) -> None:
     if not reload_check:
         run_emitir_guia_happy_paths()
     print("Preview E2E checks passed.")
+
+
+def main(*, reload_check: bool = False) -> None:
+    if not reload_check:
+        _run_checks(reload_check=False)
+        return
+
+    if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", BASE_URL):
+        fail("Reload E2E requires the preview loopback tunnel")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), RefuseRedirects()
+    )
+    state = RELOAD_HTTP.set(opener)
+    try:
+        _run_checks(reload_check=True)
+    finally:
+        RELOAD_HTTP.reset(state)
 
 
 if __name__ == "__main__":

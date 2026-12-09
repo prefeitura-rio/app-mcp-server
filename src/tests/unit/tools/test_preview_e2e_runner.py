@@ -19,7 +19,9 @@ import importlib.util
 import json
 import sys
 import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -465,6 +467,7 @@ def test_recarga_exercita_contratos_sem_emitir_guia(consulta, monkeypatch):
 
     monkeypatch.setattr(consulta, "request_text", lambda path: (200, "OK"))
     monkeypatch.setattr(consulta, "post_json", post)
+    monkeypatch.setattr(consulta, "BASE_URL", "http://127.0.0.1:8080")
 
     consulta.main(reload_check=True)
 
@@ -484,9 +487,57 @@ def test_recarga_exercita_contratos_sem_emitir_guia(consulta, monkeypatch):
             {"consulta_debitos": "cpfCnpj", "cpfCnpj": "sem-digitos"},
             "token-sintetico",
         ),
-        ("/emitir_guia", {}, "token-sintetico"),
-        ("/emitir_guia_regularizacao", {}, "token-sintetico"),
+        ("/v2/emitir_guia", {}, "token-sintetico"),
+        ("/v2/emitir_guia_regularizacao", {}, "token-sintetico"),
     ]
+
+
+@pytest.mark.parametrize("redirect_on_health", [True, False])
+def test_recarga_nao_segue_redirects(consulta, monkeypatch, redirect_on_health):
+    visited: list[str] = []
+
+    class RedirectingPreview(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            visited.append(self.path)
+            if self.path == "/health" and not redirect_on_health:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"OK")
+            else:
+                self.redirect()
+
+        def do_POST(self) -> None:
+            visited.append(self.path)
+            if self.headers.get("Authorization"):
+                self.redirect()
+            else:
+                self.send_response(401)
+                self.end_headers()
+
+        def redirect(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", "/outside-preview")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), RedirectingPreview) as server:
+        monkeypatch.setattr(
+            consulta, "BASE_URL", f"http://127.0.0.1:{server.server_port}"
+        )
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            with pytest.raises(SystemExit) as excinfo:
+                consulta.main(reload_check=True)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert excinfo.value.code == 1
+    assert visited == (
+        ["/health"]
+        if redirect_on_health
+        else ["/health", "/consulta_debitos", "/consulta_debitos"]
+    )
 
 
 def test_recarga_reprova_com_pgm_indisponivel_apos_tentativas(

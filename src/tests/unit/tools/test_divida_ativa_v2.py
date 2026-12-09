@@ -742,12 +742,14 @@ async def test_selecao_vazia_nao_chama_a_pgm(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"dicionario_itens": {"1": GUIA}, "lista_guias": [], "apenas_um_item": "1"}],
+)
 async def test_selecao_vazia_na_regularizacao_tambem_e_recusada(
-    pgm_mock, interceptor_mock
+    pgm_mock, interceptor_mock, payload
 ):
-    resultado = await emitir_guia_regularizacao_v2(
-        {"dicionario_itens": {"1": GUIA}, "lista_guias": [], "apenas_um_item": "1"}
-    )
+    resultado = await emitir_guia_regularizacao_v2(payload)
 
     assert resultado["api_resposta_sucesso"] is False
     assert resultado["api_descricao_erro"] == MENSAGEM_SELECAO_VAZIA
