@@ -8,40 +8,11 @@ import src.tools.equipments.openlocationcode as olc
 from src.utils.http_client import InterceptedHTTPClient
 from src.tools.cor_alert_tools import (
     _extract_google_neighborhood,
+    _resultado_so_da_cidade,
     normalize_neighborhood,
 )
 
 # from src.utils.log import logger
-
-# Tipos de resultado do Google Maps que só localizam uma área maior que o bairro
-# (a cidade, o estado ou o país). O texto acrescenta ` - Rio de Janeiro, RJ` à
-# consulta, então um endereço que o Google não reconhece (texto sem rua nem
-# bairro) volta como `status == "OK"` com o resultado da própria cidade: um
-# ponto no Centro que a busca trataria como o endereço do cidadão (DEV-1047).
-# Bairro vem como `sublocality`/`neighborhood` e rua como `route`/
-# `street_address`: nenhum deles cabe aqui.
-_TIPOS_SO_DA_CIDADE: frozenset[str] = frozenset(
-    {
-        "locality",
-        "political",
-        "colloquial_area",
-        "country",
-        "administrative_area_level_1",
-        "administrative_area_level_2",
-    }
-)
-
-
-def _resultado_so_da_cidade(result: dict) -> bool:
-    """O resultado do Google resolve só a cidade (ou algo maior), sem rua nem bairro.
-
-    Resultado sem `types` não se classifica e segue como válido: a decisão só
-    recusa o que o Google disse, explicitamente, ser da cidade para cima.
-    """
-    tipos = result.get("types")
-    if not isinstance(tipos, list) or not tipos:
-        return False
-    return all(tipo in _TIPOS_SO_DA_CIDADE for tipo in tipos)
 
 
 def get_coords_from_nominatim_api(address: str) -> dict:
