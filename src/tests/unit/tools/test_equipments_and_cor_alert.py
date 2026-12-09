@@ -216,6 +216,8 @@ async def test_equipments_tools_instructions_and_whitelist(monkeypatch):
         sys.modules,
         "src.tools.equipments.pluscode_service",
         types.SimpleNamespace(
+            # `equipments_tools` importa o tipo para tratar o endereço sem coordenadas.
+            GeocodingError=type("GeocodingError", (Exception,), {}),
             get_category_equipments=lambda: asyncio.sleep(0, result={"cats": ["A"]}),
             get_tematic_instructions_for_equipments=lambda: asyncio.sleep(
                 0, result={"ok": True}
