@@ -1483,6 +1483,10 @@ def _generate_cache_key(
 
     Sem ``cache_namespace`` cai no hash de SQL + parâmetros, que mantém os
     chamadores genéricos funcionando (e nunca colide entre queries distintas).
+
+    Esta chave só vai ao Redis. O que sai da aplicação (log, atributo de span,
+    texto de exceção) usa `_rotulo_da_chave_para_log`: a chave legível carrega
+    o que localiza o cidadão (o `plus8` de equipamentos, célula de ~275 m).
     """
     if cache_namespace:
         partes = [
@@ -1506,6 +1510,51 @@ def _generate_cache_key(
     return f"{CACHE_KEY_PREFIX}:{key_hash}"
 
 
+# Texto no lugar da chave quando quem chama não diz que rótulo de log usar: ele
+# nunca cai de volta para a chave inteira (DEV-1053).
+_CHAVE_OMITIDA = "[omitida]"
+
+
+def _rotulo_da_chave_para_log(
+    cache_key: str,
+    query: str,
+    cache_namespace: str = None,
+    cache_key_parts: dict = None,
+    cache_key_log_parts=None,
+) -> str:
+    """Chave de cache no formato que pode ir a log, a span e a texto de exceção.
+
+    A chave semântica (`bq_cache:equipments:cats=CRAS:plus8=589R2PXQ+:sql=...`)
+    existe para o Redis: legível e varrível por região. Fora dele ela é dado
+    pessoal, porque o `plus8` é uma célula de ~275 m que localiza o cidadão, e
+    a redação global de logs (`src/utils/pii.py`) não o reconhece (DEV-1053).
+    O rótulo é a mesma chave só com as partes que o chamador declarou em
+    `cache_key_log_parts`::
+
+        bq_cache:equipments:cats=CRAS:sql=0a1b2c3d
+
+    Lista de permissão, e não de bloqueio, como o registro de `/tools/equipments`
+    na tabela `mcp` (DEV-1048): parte nova da chave não chega ao log sem alguém
+    decidir. Sem `cache_key_log_parts` o rótulo é só namespace e hash do SQL, o
+    bastante para saber de que cache se trata; as linhas de log de uma mesma
+    chamada se ligam pelo `trace_id`.
+
+    Sem `cache_namespace` a chave já é um hash opaco de SQL + parâmetros e vai
+    como está.
+    """
+    if not cache_namespace:
+        return cache_key
+    if isinstance(cache_key_log_parts, str):
+        cache_key_log_parts = (cache_key_log_parts,)
+    permitidas = frozenset(cache_key_log_parts or ())
+    partes_do_rotulo = {
+        nome: valor
+        for nome, valor in (cache_key_parts or {}).items()
+        if nome in permitidas
+    }
+    return _generate_cache_key(query, None, cache_namespace, partes_do_rotulo)
+
+
 # ---------------------------------------------------------------------------
 # Single-flight: uma query por chave, por processo.
 #
@@ -1521,7 +1570,9 @@ _inflight_refs: dict = {}
 
 
 @contextlib.asynccontextmanager
-async def _single_flight(key: str, deadline: float = None):
+async def _single_flight(
+    key: str, deadline: float = None, rotulo: str = _CHAVE_OMITIDA
+):
     """Serializa, dentro do processo, as chamadas que disputam a mesma chave.
 
     `deadline` é um instante de `loop.time()`, não uma duração: é o mesmo
@@ -1532,6 +1583,10 @@ async def _single_flight(key: str, deadline: float = None):
     critério de aceite do CHATR-125 ("não trava o tool call indefinidamente")
     não se sustentava justamente sob a concorrência que o cache existe para
     atender: todo mundo pedindo a mesma região ao mesmo tempo.
+
+    `key` só identifica o lock. O texto das exceções usa `rotulo`: a mensagem
+    volta ao agente, vai ao log e ao error interceptor, e a chave tem o `plus8`
+    do cidadão (DEV-1053; ver `_rotulo_da_chave_para_log`).
     """
     loop = asyncio.get_running_loop()
     lock = _inflight_locks.get(key)
@@ -1547,7 +1602,7 @@ async def _single_flight(key: str, deadline: float = None):
             restante = deadline - loop.time()
             if restante <= 0:
                 raise BigQueryTimeoutError(
-                    f"BigQuery single-flight wait timed out for key {key}"
+                    f"BigQuery single-flight wait timed out for key {rotulo}"
                 )
             try:
                 # `asyncio.timeout` e não `wait_for`: o `wait_for` embrulha o
@@ -1565,7 +1620,7 @@ async def _single_flight(key: str, deadline: float = None):
                 # `from None`: o TimeoutError do prazo não acrescenta nada ao
                 # daqui, e encadear os dois só polui o traceback.
                 raise BigQueryTimeoutError(
-                    f"BigQuery single-flight wait timed out for key {key}"
+                    f"BigQuery single-flight wait timed out for key {rotulo}"
                 ) from None
         adquirido = True
         yield
@@ -1838,13 +1893,16 @@ _CACHE_MISS = object()
 _CACHE_UNAVAILABLE = object()
 
 
-async def _cache_read(cache_key: str, span):
+async def _cache_read(cache_key: str, span, rotulo: str = _CHAVE_OMITIDA):
     """Lê do cache. Devolve `_CACHE_MISS` quando não há valor utilizável.
 
     Qualquer falha do Redis é degradação, não erro: o BigQuery continua sendo a
     fonte da verdade. O que muda em relação a só logar um warning é o atributo
     no span — sem ele, um cache 100% inoperante é indistinguível de um cache
     que só não teve acertos.
+
+    `cache_key` é o que se pergunta ao Redis; `rotulo`, o que pode ir ao log
+    (DEV-1053).
     """
     try:
         redis_client = await get_async_redis_client()
@@ -1869,7 +1927,7 @@ async def _cache_read(cache_key: str, span):
             # sobrescreve o lixo. O Redis aqui está saudável — ele respondeu.
             span.set_attribute("cache.corrupt_value", type(e).__name__)
             logger.warning(
-                f"Valor inválido no cache do BigQuery (chave {cache_key}), "
+                f"Valor inválido no cache do BigQuery (chave {rotulo}), "
                 f"tratando como miss e sobrescrevendo: {e}"
             )
             return _CACHE_MISS
@@ -1883,7 +1941,12 @@ async def _cache_read(cache_key: str, span):
 
 
 async def _cache_write(
-    cache_key: str, rows: List[dict], ttl: int, span, restante: float = None
+    cache_key: str,
+    rows: List[dict],
+    ttl: int,
+    span,
+    restante: float = None,
+    rotulo: str = _CHAVE_OMITIDA,
 ) -> None:
     """Grava no cache, com jitter no TTL. Falha aqui nunca derruba a query.
 
@@ -1900,6 +1963,8 @@ async def _cache_write(
     próxima requisição pagar outro miss. Cancelar no meio é seguro — o cliente
     do Redis derruba a conexão em `BaseException` justamente para não devolver
     ao pool uma conexão com resposta pendente.
+
+    `cache_key` é onde se grava; `rotulo`, o que pode ir ao log (DEV-1053).
     """
     if restante is not None and restante <= 0:
         span.set_attribute("cache.write_skipped", "budget_exhausted")
@@ -1927,7 +1992,7 @@ async def _cache_write(
         span.set_attribute("cache.write_timeout", True)
         logger.warning(
             f"Orçamento esgotado antes de gravar o cache do BigQuery "
-            f"(chave {cache_key}); resultado devolvido sem cachear."
+            f"(chave {rotulo}); resultado devolvido sem cachear."
         )
     except Exception as e:
         span.set_attribute("cache.write_error", type(e).__name__)
@@ -1999,6 +2064,7 @@ async def get_bigquery_result(
     timeout_seconds: float = None,
     cache_namespace: str = None,
     cache_key_parts: dict = None,
+    cache_key_log_parts: tuple = None,
 ) -> List[dict]:
     """
     Executes a BigQuery query with caching and non-blocking executor execution.
@@ -2013,6 +2079,10 @@ async def get_bigquery_result(
             Sem ele a chave cai no hash do SQL — ver `_generate_cache_key`.
         cache_key_parts: Parâmetros semânticos que identificam a consulta
             (ex.: `{"plus8": ..., "cats": [...]}`).
+        cache_key_log_parts: Nomes, dentre os de `cache_key_parts`, que podem
+            aparecer em log, atributo de span e mensagem de exceção (ex.:
+            `("cats",)`). O resto da chave só vai ao Redis. Sem ele nenhuma
+            parte vai: o `plus8` do cidadão localiza a pessoa (DEV-1053).
 
     Returns:
         List of dictionaries with query results
@@ -2052,12 +2122,17 @@ async def get_bigquery_result(
         cache_key = _generate_cache_key(
             query, query_parameters, cache_namespace, cache_key_parts
         )
-        span.set_attribute("cache.key", cache_key)
+        # `cache_key` é só para o Redis. Span, log e texto de exceção usam o
+        # rótulo, sem o que localiza o cidadão (DEV-1053).
+        rotulo = _rotulo_da_chave_para_log(
+            cache_key, query, cache_namespace, cache_key_parts, cache_key_log_parts
+        )
+        span.set_attribute("cache.key", rotulo)
 
-        cached = await _cache_read(cache_key, span)
+        cached = await _cache_read(cache_key, span, rotulo)
         if cached is not _CACHE_MISS and cached is not _CACHE_UNAVAILABLE:
             span.set_attribute("cache.hit", True)
-            logger.info(f"BigQuery cache hit para chave: {cache_key}")
+            logger.info(f"BigQuery cache hit para chave: {rotulo}")
             return cached
 
         # Redis que acabou de falhar na leitura vai falhar na escrita também, e
@@ -2069,9 +2144,9 @@ async def get_bigquery_result(
         # Só uma execução por chave dentro deste processo. Quem chegar junto
         # espera e é atendido pela leitura de cache logo abaixo, em vez de
         # disparar a mesma query em paralelo.
-        async with _single_flight(cache_key, deadline):
+        async with _single_flight(cache_key, deadline, rotulo):
             if not redis_indisponivel:
-                cached = await _cache_read(cache_key, span)
+                cached = await _cache_read(cache_key, span, rotulo)
                 if cached is not _CACHE_MISS and cached is not _CACHE_UNAVAILABLE:
                     span.set_attribute("cache.hit", True)
                     span.set_attribute("cache.coalesced", True)
@@ -2090,7 +2165,12 @@ async def get_bigquery_result(
                 # A gravação sai do mesmo orçamento da chamada: é o que mantém
                 # o teto de latência do tool call igual ao timeout configurado.
                 await _cache_write(
-                    cache_key, outcome.rows, ttl, span, deadline - loop.time()
+                    cache_key,
+                    outcome.rows,
+                    ttl,
+                    span,
+                    deadline - loop.time(),
+                    rotulo,
                 )
 
             return outcome.rows

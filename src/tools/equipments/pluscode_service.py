@@ -205,11 +205,17 @@ async def get_pluscode_coords_equipments(
         # erro de até ~275m e, junto a uma fronteira de território, possivelmente
         # o conjunto da célula vizinha. Trocar por chave com coordenadas
         # arredondadas é o caminho se isso passar a incomodar.
+        #
+        # A chave inteira, com o `plus8`, só vai ao Redis. Log, atributo de span
+        # e mensagem de exceção recebem a chave só com as categorias
+        # (`cache_key_log_parts`): o `plus8` localiza o cidadão e a redação
+        # global de logs não o reconhece (DEV-1053).
         data = await get_bigquery_result(
             query=query,
             query_parameters=query_parameters,
             cache_namespace="equipments",
             cache_key_parts={"plus8": plus8, "cats": categories},
+            cache_key_log_parts=("cats",),
         )
 
         return {
@@ -230,7 +236,9 @@ async def get_pluscode_coords_equipments(
         # Transitório: a consulta demorou mais que o orçamento, normalmente sob
         # concorrência. `warning`, não `error` — é degradação prevista, e
         # repetir a chamada tem chance real de funcionar.
-        logger.warning(f"Timeout na consulta de equipamentos (plus8={plus8}): {e}")
+        # Sem o `plus8` na linha (DEV-1053): ele localiza o cidadão. O `{e}` já
+        # traz o rótulo da chave de cache, que também não o tem.
+        logger.warning(f"Timeout na consulta de equipamentos: {e}")
         return {
             "error": "Consulta ao BigQuery excedeu o tempo limite",
             "message": str(e),
@@ -248,9 +256,7 @@ async def get_pluscode_coords_equipments(
         # A camada de leitura classificou como "não era prazo nem falha
         # conhecida". `exception` para levar o traceback junto: `__cause__`
         # carrega a exceção original, que é a única pista do que de fato houve.
-        logger.exception(
-            f"Erro INESPERADO na consulta de equipamentos (plus8={plus8}): {e!r}"
-        )
+        logger.exception(f"Erro INESPERADO na consulta de equipamentos: {e!r}")
         return {
             "error": "Erro inesperado na consulta ao BigQuery",
             "message": str(e),
@@ -259,9 +265,7 @@ async def get_pluscode_coords_equipments(
         # Rede de segurança para o que nem passou pelo BigQuery — montagem da
         # resposta, por exemplo. O contrato com a tool é o mesmo: falha vira
         # dado, nunca exceção que estoura o tool call.
-        logger.exception(
-            f"Erro INESPERADO ao buscar equipamentos (plus8={plus8}): {e!r}"
-        )
+        logger.exception(f"Erro INESPERADO ao buscar equipamentos: {e!r}")
         return {
             "error": "Erro inesperado ao buscar equipamentos",
             "message": str(e),
@@ -348,6 +352,7 @@ async def get_tematic_instructions_for_equipments(tema: str = "geral") -> List[d
             query_parameters=query_parameters,
             cache_namespace="equipments_instructions",
             cache_key_parts={"tema": tema},
+            cache_key_log_parts=("tema",),
         )
     except GoogleAPIError as e:
         # Caso esperado. `equipamentos_instrucoes` é tabela externa sobre uma

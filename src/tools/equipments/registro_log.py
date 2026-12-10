@@ -30,9 +30,11 @@ O que fica, e para quê:
 - `error`, só quando a busca falhou: o rótulo fixo da tool ("Consulta ao BigQuery
   excedeu o tempo limite", "Erro no request do bigquery"...), que separa prazo,
   falha conhecida e falha inesperada. O `message` fica de fora: é o `str` da
-  exceção, texto livre, e o da espera do single-flight do BigQuery leva a chave
-  de cache inteira (`...:plus8=<plus8>:...`), ou seja, a célula do cidadão. O
-  detalhe da falha segue nos logs da aplicação.
+  exceção, texto livre, e o da espera do single-flight do BigQuery levava a
+  chave de cache inteira (`...:plus8=<plus8>:...`), ou seja, a célula do
+  cidadão (DEV-1053 tirou o `plus8` desse texto; a lista de permissão continua
+  valendo para o texto livre que vier). O detalhe da falha segue nos logs da
+  aplicação.
 
 As linhas já gravadas antes desta mudança não são tocadas aqui: retenção e
 expurgo são decisão de quem responde pelos dados.
