@@ -1,10 +1,12 @@
 import asyncio
 import functools
+import inspect
 from typing import List, Optional
 
 from google.api_core.exceptions import GoogleAPIError
 from google.cloud import bigquery
 
+from src.tools.equipments.registro_log import categorias_para_log
 from src.tools.equipments.utils import get_plus8_coords_from_address
 from src.utils.bigquery import (
     BigQueryQueryError,
@@ -13,6 +15,7 @@ from src.utils.bigquery import (
 )
 from src.utils.error_interceptor import interceptor
 from src.utils.log import logger
+from src.utils.pii import resumir_texto_livre
 
 
 class GeocodingError(Exception):
@@ -53,9 +56,40 @@ async def _geocodificar(address: str):
 _ARGUMENTOS_DO_ENDERECO: tuple[str, ...] = ("address",)
 
 
+def _input_body_da_busca(args: tuple, kwargs: dict) -> dict:
+    """`input_body` do report de `get_pluscode_coords_equipments` ao error
+    interceptor.
+
+    O `address` vai resumido (tamanho e tipos de dado pessoal), como o
+    `free_text_params` do interceptor faz (DEV-411). O padrão copiava a lista
+    `categories` com o valor, e ela vem do agente, que pode ter copiado a fala do
+    cidadão numa categoria: aqui vai com a mesma redação e o mesmo teto de
+    tamanho do registro de `/tools/equipments` (DEV-1048), e as categorias reais
+    (`CRAS`, `PONTOS_DE_APOIO`) seguem legíveis (DEV-1113).
+
+    Lista de permissão: só `address` e `categories` vão ao report, e um
+    parâmetro novo da função não chega lá sem alguém decidir. Se isto levantar
+    (`categories` que não é lista, por exemplo), o interceptor reduz o report ao
+    nome e ao tipo de cada argumento.
+    """
+    argumentos = (
+        inspect.signature(get_pluscode_coords_equipments)
+        .bind_partial(*args, **kwargs)
+        .arguments
+    )
+    corpo: dict = {
+        nome: resumir_texto_livre(argumentos[nome])
+        for nome in _ARGUMENTOS_DO_ENDERECO
+        if nome in argumentos
+    }
+    if "categories" in argumentos:
+        corpo["categories"] = categorias_para_log(argumentos["categories"])
+    return corpo
+
+
 @interceptor(
     source={"source": "mcp", "tool": "equipments"},
-    free_text_params=_ARGUMENTOS_DO_ENDERECO,
+    extract_input_body=_input_body_da_busca,
 )
 async def get_pluscode_coords_equipments(
     address, categories: Optional[List[str]] = None
@@ -210,12 +244,21 @@ async def get_pluscode_coords_equipments(
         # e mensagem de exceção recebem a chave só com as categorias
         # (`cache_key_log_parts`): o `plus8` localiza o cidadão e a redação
         # global de logs não o reconhece (DEV-1053).
+        #
+        # As categorias vêm do agente, que pode ter copiado a fala do cidadão
+        # numa delas, e a redação global só pega o que tem formato. Por isso o
+        # rótulo (e o `input_body` do report ao interceptor) leva as categorias
+        # com a redação e o teto do registro de `/tools/equipments`
+        # (`cache_key_log_values`), e só a chave do Redis segue com o valor
+        # original (DEV-1113). As de verdade (`CRAS`, `CF`, `PONTOS_DE_APOIO`)
+        # atravessam intactas.
         data = await get_bigquery_result(
             query=query,
             query_parameters=query_parameters,
             cache_namespace="equipments",
             cache_key_parts={"plus8": plus8, "cats": categories},
             cache_key_log_parts=("cats",),
+            cache_key_log_values={"cats": categorias_para_log(categories)},
         )
 
         return {

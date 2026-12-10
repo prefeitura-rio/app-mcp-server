@@ -1515,14 +1515,27 @@ def _generate_cache_key(
 _CHAVE_OMITIDA = "[omitida]"
 
 
-def _partes_permitidas_no_log(cache_key_parts: dict, cache_key_log_parts) -> dict:
+def _partes_permitidas_no_log(
+    cache_key_parts: dict, cache_key_log_parts, cache_key_log_values: dict = None
+) -> dict:
     """As partes de `cache_key_parts` que `cache_key_log_parts` deixa ir a log,
-    a span e ao report do error interceptor. Sem declarar, nenhuma."""
+    a span e ao report do error interceptor. Sem declarar, nenhuma.
+
+    Parte que vem do agente (as categorias de equipamentos, onde ele pode ter
+    copiado a fala do cidadão) vai ao log redigida, e não como está na chave do
+    Redis: `cache_key_log_values` dá, por nome, o valor que o log leva no lugar
+    do valor de `cache_key_parts` (DEV-1113). Só vale para o nome que também foi
+    permitido em `cache_key_log_parts`, e nome permitido sem valor aqui leva o
+    valor da chave: quem declara a parte decide se ele precisa de redação.
+    """
     if isinstance(cache_key_log_parts, str):
         cache_key_log_parts = (cache_key_log_parts,)
     permitidas = frozenset(cache_key_log_parts or ())
+    valores_do_log = (
+        cache_key_log_values if isinstance(cache_key_log_values, dict) else {}
+    )
     return {
-        nome: valor
+        nome: valores_do_log.get(nome, valor)
         for nome, valor in (cache_key_parts or {}).items()
         if nome in permitidas
     }
@@ -1534,6 +1547,7 @@ def _rotulo_da_chave_para_log(
     cache_namespace: str = None,
     cache_key_parts: dict = None,
     cache_key_log_parts=None,
+    cache_key_log_values: dict = None,
 ) -> str:
     """Chave de cache no formato que pode ir a log, a span e a texto de exceção.
 
@@ -1552,12 +1566,18 @@ def _rotulo_da_chave_para_log(
     bastante para saber de que cache se trata; as linhas de log de uma mesma
     chamada se ligam pelo `trace_id`.
 
+    A parte que o agente preenche com texto livre (`cats`) leva o valor que o
+    chamador passou em `cache_key_log_values`, já redigido e com teto de
+    tamanho, e não o da chave do Redis (DEV-1113).
+
     Sem `cache_namespace` a chave já é um hash opaco de SQL + parâmetros e vai
     como está.
     """
     if not cache_namespace:
         return cache_key
-    partes_do_rotulo = _partes_permitidas_no_log(cache_key_parts, cache_key_log_parts)
+    partes_do_rotulo = _partes_permitidas_no_log(
+        cache_key_parts, cache_key_log_parts, cache_key_log_values
+    )
     return _generate_cache_key(query, None, cache_namespace, partes_do_rotulo)
 
 
@@ -2069,9 +2089,11 @@ def _input_body_da_leitura(args: tuple, kwargs: dict) -> dict:
     para o interceptor a cada timeout ou erro da leitura, com a célula que
     localiza o cidadão e que a redação por regex não reconhece (DEV-1053). Aqui
     vão os mesmos argumentos, e `cache_key_parts` só com o que
-    `cache_key_log_parts` permite, a mesma lista de permissão do rótulo da chave.
-    `query_parameters` segue como lista: o encoder do interceptor a reduz a nome
-    e tipo de cada parâmetro, sem o valor (CHATR-322).
+    `cache_key_log_parts` permite, a mesma lista de permissão do rótulo da chave
+    e com os mesmos valores (`cache_key_log_values`: as categorias que o agente
+    mandou saem redigidas, DEV-1113). `query_parameters` segue como lista: o
+    encoder do interceptor a reduz a nome e tipo de cada parâmetro, sem o valor
+    (CHATR-322).
     """
     nomes = list(inspect.signature(get_bigquery_result).parameters)
     argumentos = dict(zip(nomes, args))
@@ -2081,8 +2103,13 @@ def _input_body_da_leitura(args: tuple, kwargs: dict) -> dict:
     for nome, valor in argumentos.items():
         if nome == "cache_key_parts" and isinstance(valor, dict):
             corpo[nome] = _partes_permitidas_no_log(
-                valor, argumentos.get("cache_key_log_parts")
+                valor,
+                argumentos.get("cache_key_log_parts"),
+                argumentos.get("cache_key_log_values"),
             )
+        elif nome == "cache_key_log_values":
+            # Já está em `cache_key_parts`, no lugar do valor da chave.
+            continue
         elif nome != "cache_key_parts" and isinstance(
             valor, (str, int, float, bool, list, dict, type(None))
         ):
@@ -2109,6 +2136,7 @@ async def get_bigquery_result(
     cache_namespace: str = None,
     cache_key_parts: dict = None,
     cache_key_log_parts: tuple = None,
+    cache_key_log_values: dict = None,
 ) -> List[dict]:
     """
     Executes a BigQuery query with caching and non-blocking executor execution.
@@ -2127,6 +2155,11 @@ async def get_bigquery_result(
             aparecer em log, atributo de span e mensagem de exceção (ex.:
             `("cats",)`). O resto da chave só vai ao Redis. Sem ele nenhuma
             parte vai: o `plus8` do cidadão localiza a pessoa (DEV-1053).
+        cache_key_log_values: Valor, por nome, que o log leva no lugar do de
+            `cache_key_parts` (ex.: `{"cats": [...categorias redigidas...]}`).
+            Para a parte que o agente preenche com texto livre: a chave do
+            Redis segue com o valor original, e log, span e report ao error
+            interceptor com o redigido (DEV-1113).
 
     Returns:
         List of dictionaries with query results
@@ -2169,7 +2202,12 @@ async def get_bigquery_result(
         # `cache_key` é só para o Redis. Span, log e texto de exceção usam o
         # rótulo, sem o que localiza o cidadão (DEV-1053).
         rotulo = _rotulo_da_chave_para_log(
-            cache_key, query, cache_namespace, cache_key_parts, cache_key_log_parts
+            cache_key,
+            query,
+            cache_namespace,
+            cache_key_parts,
+            cache_key_log_parts,
+            cache_key_log_values,
         )
         span.set_attribute("cache.key", rotulo)
 
