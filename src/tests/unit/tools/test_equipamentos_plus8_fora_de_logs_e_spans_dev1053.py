@@ -15,6 +15,9 @@ Invariantes cobertos aqui:
 - nenhum log, atributo, evento, status de span nem texto de exceção carrega o
   `plus8`, no acerto, no erro, na espera do single-flight e com o Redis
   degradado, e a mesma chamada repetida (miss e depois hit) continua limpa;
+- o report ao error interceptor (`@interceptor` de `get_bigquery_result`), que
+  copia os argumentos de tipo `dict` e `list` com o valor, também sai sem o
+  `plus8`: o `cache_key_parts` vai só com o que `cache_key_log_parts` permite;
 - a chave que chega ao Redis não muda: continua legível e varrível por região
   (`SCAN MATCH bq_cache:equipments:*plus8=<plus8>*`);
 - o rótulo de log é lista de permissão: sem `cache_key_log_parts`, nenhuma parte
@@ -38,7 +41,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 
 from src.tools.equipments import pluscode_service
-from src.utils import bigquery
+from src.utils import bigquery, error_interceptor
 from src.utils.bigquery import BigQueryQueryError, BigQueryTimeoutError
 
 # Dados sintéticos. O fragmento sem o `+` pega também um vazamento parcial.
@@ -346,6 +349,131 @@ async def test_falha_conhecida_do_bigquery_nao_leva_o_plus8_ao_log(amb):
     assert resposta["error"] == "Erro no request do bigquery"
     assert "Erro no request do bigquery" in amb.texto_dos_logs()
     amb.sem_plus8(extra=json.dumps(resposta))
+
+
+# ---------------------------------------------------------------------------
+# Error interceptor: o `input_body` do report de `get_bigquery_result`
+# ---------------------------------------------------------------------------
+
+
+def _reports_ao_interceptor(mock) -> list[dict]:
+    """O que cada `send_error_to_interceptor` recebeu, com o `input_body`
+    serializado como o envio real o serializa (parâmetro de query do BigQuery
+    vira nome e tipo, sem valor)."""
+    reports = []
+    for chamada in mock.await_args_list:
+        kwargs = dict(chamada.kwargs)
+        kwargs["input_body"] = json.loads(
+            json.dumps(
+                kwargs["input_body"],
+                ensure_ascii=False,
+                cls=error_interceptor._InterceptorJSONEncoder,
+            )
+        )
+        reports.append(kwargs)
+    return reports
+
+
+@pytest.mark.asyncio
+async def test_report_ao_interceptor_nao_leva_o_plus8_no_input_body(
+    amb, block_real_error_interceptor
+):
+    """O timeout propaga por `get_bigquery_result`, e o `@interceptor` dele
+    reporta o erro com os argumentos da chamada: `cache_key_parts` é `dict`, tipo
+    que o interceptor copia com o valor, e levava o `plus8` em claro."""
+    amb.query(
+        erro=BigQueryTimeoutError("BigQuery query execution timed out after 5.0s")
+    )
+
+    resposta = await amb.buscar()
+
+    assert resposta["error"] == "Consulta ao BigQuery excedeu o tempo limite"
+    reports = [
+        r
+        for r in _reports_ao_interceptor(block_real_error_interceptor)
+        if r["source"]["function"] == "get_bigquery_result"
+    ]
+    assert len(reports) == 1
+    (report,) = reports
+    assert report["error_message"] == "BigQuery query execution timed out after 5.0s"
+    corpo = report["input_body"]
+    # O que ajuda a achar a consulta continua lá...
+    assert corpo["cache_namespace"] == "equipments"
+    assert corpo["cache_key_parts"] == {"cats": ["CRAS"]}
+    assert corpo["query_parameters"] == [
+        {"name": "plus8", "type": "STRING"},
+        {"name": "longitude", "type": "FLOAT64"},
+        {"name": "latitude", "type": "FLOAT64"},
+        {"name": "categories", "type": "ARRAY"},
+    ]
+    # ...e nada do que localiza o cidadão sai, em nenhum report.
+    for r in _reports_ao_interceptor(block_real_error_interceptor):
+        assert FRAGMENTO_DO_PLUS8 not in json.dumps(r, ensure_ascii=False, default=str)
+
+
+@pytest.mark.asyncio
+async def test_report_da_espera_do_single_flight_nao_leva_o_plus8(
+    amb, block_real_error_interceptor
+):
+    """O texto da exceção e o `input_body` do report, juntos, sem a célula."""
+    amb._monkeypatch.setattr(
+        bigquery.env, "BIGQUERY_TIMEOUT_SECONDS", 0.1, raising=False
+    )
+    amb.query(linhas=LINHAS, atraso=0.4)
+
+    primeira = asyncio.create_task(amb.buscar())
+    await asyncio.sleep(0.02)
+    await amb.buscar()
+    await primeira
+
+    reports = _reports_ao_interceptor(block_real_error_interceptor)
+    assert any("single-flight wait timed out" in r["error_message"] for r in reports)
+    for r in reports:
+        assert FRAGMENTO_DO_PLUS8 not in json.dumps(r, ensure_ascii=False, default=str)
+
+
+def test_input_body_do_bigquery_sem_cache_key_log_parts_nao_leva_parte_nenhuma():
+    """Lista de permissão também aqui: quem não declara não leva parte da chave,
+    e o que não é `dict` não é copiado."""
+    corpo = bigquery._input_body_da_leitura(
+        ("select 1",), {"cache_key_parts": {"plus8": PLUS8, "cats": ["CRAS"]}}
+    )
+    assert corpo == {"query": "select 1", "cache_key_parts": {}}
+
+    corpo = bigquery._input_body_da_leitura(
+        (),
+        {
+            "query": "select 1",
+            "cache_key_parts": [PLUS8],
+            "cache_key_log_parts": ("cats",),
+        },
+    )
+    assert corpo["cache_key_parts"] == "list"
+    assert PLUS8 not in json.dumps(corpo)
+
+
+def test_input_body_do_bigquery_aceita_chamada_posicional_e_tipos_desconhecidos():
+    corpo = bigquery._input_body_da_leitura(
+        (
+            "select 1",
+            [],
+            50,
+            0,
+            3.5,
+            "equipments",
+            {"plus8": PLUS8, "cats": ["A"]},
+            "cats",
+        ),
+        {},
+    )
+
+    assert corpo["cache_key_parts"] == {"cats": ["A"]}
+    assert corpo["page_size"] == 50
+    assert corpo["timeout_seconds"] == 3.5
+    assert corpo["cache_namespace"] == "equipments"
+    assert PLUS8 not in json.dumps(corpo)
+    # Objeto que não é de tipo simples vai só com o nome da classe.
+    assert bigquery._input_body_da_leitura((object(),), {})["query"] == "object"
 
 
 # ---------------------------------------------------------------------------

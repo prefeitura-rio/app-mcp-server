@@ -1515,6 +1515,19 @@ def _generate_cache_key(
 _CHAVE_OMITIDA = "[omitida]"
 
 
+def _partes_permitidas_no_log(cache_key_parts: dict, cache_key_log_parts) -> dict:
+    """As partes de `cache_key_parts` que `cache_key_log_parts` deixa ir a log,
+    a span e ao report do error interceptor. Sem declarar, nenhuma."""
+    if isinstance(cache_key_log_parts, str):
+        cache_key_log_parts = (cache_key_log_parts,)
+    permitidas = frozenset(cache_key_log_parts or ())
+    return {
+        nome: valor
+        for nome, valor in (cache_key_parts or {}).items()
+        if nome in permitidas
+    }
+
+
 def _rotulo_da_chave_para_log(
     cache_key: str,
     query: str,
@@ -1544,14 +1557,7 @@ def _rotulo_da_chave_para_log(
     """
     if not cache_namespace:
         return cache_key
-    if isinstance(cache_key_log_parts, str):
-        cache_key_log_parts = (cache_key_log_parts,)
-    permitidas = frozenset(cache_key_log_parts or ())
-    partes_do_rotulo = {
-        nome: valor
-        for nome, valor in (cache_key_parts or {}).items()
-        if nome in permitidas
-    }
+    partes_do_rotulo = _partes_permitidas_no_log(cache_key_parts, cache_key_log_parts)
     return _generate_cache_key(query, None, cache_namespace, partes_do_rotulo)
 
 
@@ -2055,7 +2061,45 @@ async def _run_query_com_timeout(
         ) from e
 
 
-@interceptor(source={"source": "mcp", "tool": "bigquery"})
+def _input_body_da_leitura(args: tuple, kwargs: dict) -> dict:
+    """`input_body` do report de `get_bigquery_result` ao error interceptor.
+
+    O padrão do interceptor copia os argumentos de tipo simples com o valor, e
+    `dict` e `list` são simples: `cache_key_parts={"plus8": ...}` ia em claro
+    para o interceptor a cada timeout ou erro da leitura, com a célula que
+    localiza o cidadão e que a redação por regex não reconhece (DEV-1053). Aqui
+    vão os mesmos argumentos, e `cache_key_parts` só com o que
+    `cache_key_log_parts` permite, a mesma lista de permissão do rótulo da chave.
+    `query_parameters` segue como lista: o encoder do interceptor a reduz a nome
+    e tipo de cada parâmetro, sem o valor (CHATR-322).
+    """
+    nomes = list(inspect.signature(get_bigquery_result).parameters)
+    argumentos = dict(zip(nomes, args))
+    argumentos.update(kwargs)
+
+    corpo: dict = {}
+    for nome, valor in argumentos.items():
+        if nome == "cache_key_parts" and isinstance(valor, dict):
+            corpo[nome] = _partes_permitidas_no_log(
+                valor, argumentos.get("cache_key_log_parts")
+            )
+        elif nome != "cache_key_parts" and isinstance(
+            valor, (str, int, float, bool, list, dict, type(None))
+        ):
+            corpo[nome] = valor
+        elif valor is None:
+            corpo[nome] = None
+        else:
+            # Tipo que o interceptor não copia, ou `cache_key_parts` que não é
+            # `dict` (então não se sabe o que há dentro): só o nome da classe.
+            corpo[nome] = type(valor).__name__
+    return corpo
+
+
+@interceptor(
+    source={"source": "mcp", "tool": "bigquery"},
+    extract_input_body=_input_body_da_leitura,
+)
 async def get_bigquery_result(
     query: str,
     query_parameters: list = None,
