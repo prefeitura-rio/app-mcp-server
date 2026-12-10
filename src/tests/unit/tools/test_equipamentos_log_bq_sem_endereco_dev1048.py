@@ -423,8 +423,13 @@ async def test_espera_do_single_flight_nao_grava_o_plus8_da_chave_de_cache(
 ):
     """Duas buscas da mesma região e das mesmas categorias ao mesmo tempo: a
     segunda espera a primeira e, se o prazo acaba, o `BigQueryTimeoutError` leva
-    a chave de cache (`...:plus8=<plus8>:...`) no texto. O caminho de leitura é o
-    real; só o cache e a execução da query ficam trocados."""
+    a chave de cache no texto. O caminho de leitura é o real; só o cache e a
+    execução da query ficam trocados.
+
+    Até o DEV-1053 essa chave levava o `plus8` (`...:plus8=<plus8>:...`) e este
+    teste afirmava isso, para provar que o vetor existia; agora o texto leva só
+    o rótulo da chave, sem a célula. A linha gravada continua sem o `message`
+    de qualquer jeito: a lista de permissão não depende do que o texto traz."""
     monkeypatch.setattr(
         pluscode_service, "get_bigquery_result", bigquery.get_bigquery_result
     )
@@ -466,12 +471,13 @@ async def test_espera_do_single_flight_nao_grava_o_plus8_da_chave_de_cache(
     await primeira
     await bq.esperar_gravacao()
 
-    # A espera estourou de verdade, e o texto da exceção leva a chave com o plus8...
+    # A espera estourou de verdade, e o texto da exceção já não leva o plus8 (DEV-1053)...
     mensagens = [r["message"] for r in responses if "message" in r]
     assert len(mensagens) == 1
     assert "single-flight wait timed out" in mensagens[0]
-    assert f"plus8={PLUS8}" in mensagens[0]
-    # ...mas as duas linhas gravadas, a da espera e a da busca, estão limpas.
+    assert "plus8" not in mensagens[0]
+    assert "589R2PXQ" not in mensagens[0]
+    # ...e as duas linhas gravadas, a da espera e a da busca, estão limpas.
     linhas = bq.de_equipments()
     assert len(linhas) == 2
     erros = []
