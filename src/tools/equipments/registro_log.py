@@ -49,9 +49,21 @@ from src.utils.pii import redigir_query, truncar
 _LIMITE_DA_CATEGORIA = 64
 
 
-def _categorias_para_log(categories: Optional[Iterable[Any]]) -> list[str]:
+def categorias_para_log(categories: Optional[Iterable[Any]]) -> list[str]:
     """Categorias redigidas, com teto de tamanho e em ordem estável (a busca as
-    deduplica num `set`, cuja ordem muda de processo para processo)."""
+    deduplica num `set`, cuja ordem muda de processo para processo).
+
+    É a única forma em que as categorias saem da aplicação: a linha de
+    `/tools/equipments` no BigQuery (`montar_registro_de_log`) e, na busca em si,
+    o rótulo de log e de span da chave de cache e os reports ao error
+    interceptor (DEV-1113). `categories` vem do agente, que pode ter copiado a
+    fala do cidadão numa categoria, e a redação global de logs só pega o que tem
+    formato.
+    """
+    if isinstance(categories, str):
+        # Uma `str` é iterável: sem isto a fala inteira viraria uma lista de
+        # caracteres soltos, que nenhum padrão reconhece.
+        categories = [categories]
     registradas = []
     for categoria in categories or ():
         texto, _tipos = redigir_query(str(categoria))
@@ -89,7 +101,7 @@ def montar_registro_de_log(
     bairro = coords.get("bairro_normalizado") if isinstance(coords, dict) else None
 
     registro: dict = {
-        "inputs": {"categories": _categorias_para_log(categories)},
+        "inputs": {"categories": categorias_para_log(categories)},
         "bairro": bairro,
     }
 
