@@ -195,6 +195,7 @@ Exemplo: `Documentos (contexto: matrícula na rede municipal 2027)`.
 **Decisão:**
 - **Eleitoral:** avalia o tema composto (D11), o mesmo texto que vai para a busca. A blacklist veta um termo na query ou no contexto, então o contexto não vira um jeito de contornar o filtro. A whitelist casa se o composto casar: "Documentos" com "matrícula na rede municipal 2027" passa numa whitelist de matrícula.
   - Antes, a whitelist exigia que a query casasse sozinha. A revisão apontou que isso recusaria toda chamada com query curta + contexto (o caso F4-B) assim que a whitelist do CHATR-294 fosse preenchida.
+  - Atualização de 03/12/2026: a whitelist de temas saiu sem nunca ter sido preenchida ([CHATR-453](CHATR-453-whitelist-de-dominios.md)). Com contexto, o eleitoral hoje é só a blacklist.
 - **Sem assunto:** roda na query e, se ela não tem assunto, no contexto. Barra só se os dois não têm: "Sim" com "matrícula 2027" passa; "Sim" com "ok" é barrado, com o motivo da query. 
   - Antes, qualquer contexto desligava o filtro, e "Sim (contexto: ok)" custava uma chamada ao Gemini. Com o Salesforce enviando contexto sempre, os 6,3% de bloqueio voltariam a zero (apontado na revisão).
 

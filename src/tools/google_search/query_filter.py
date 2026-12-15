@@ -10,16 +10,16 @@ decide:
 1. **sem assunto** (CHATR-314, `SemAssuntoFilter`): barra a mensagem que sozinha
    não tem o que pesquisar (`[ATTACHMENTS]`, `2027`, `Sim`, `Por favor`). Sem a
    seção `sem_assunto` no YAML, fica desligada;
-2. **eleitoral** (CHATR-294): whitelist e blacklist.
+2. **eleitoral** (CHATR-294): blacklist de termos.
 
 Cada política é uma estratégia com a mesma interface (`check`). A eleitoral é
-escolhida por `build_query_filter` a partir das listas configuradas:
+escolhida por `build_query_filter`: `BlacklistFilter` com a lista preenchida,
+`AllowAllFilter` (a busca opera normalmente) sem ela.
 
-- nada configurado → `AllowAllFilter` (a busca opera normalmente);
-- só blacklist → `BlacklistFilter`;
-- só whitelist → `WhitelistFilter`;
-- as duas → `CompositeFilter`: a whitelist decide o que entra e a blacklist ainda
-  pode vetar, porque um tema permitido pode vir junto de um termo proibido.
+A whitelist de temas em regex que o CHATR-294 previa saiu sem nunca ter sido
+preenchida: a whitelist agora é de domínios das fontes, em `domain_filter.yaml`
+(CHATR-453). Uma chave `whitelist` neste YAML impede o boot, para ninguém
+preenchê-la achando que ainda vale.
 
 As listas moram em `query_filter.yaml`, versionado no repositório, e são lidas uma
 única vez no import. Na requisição o filtro só faz comparação em memória: nada de
@@ -47,14 +47,7 @@ from src.utils.texto import normalizar
 
 CONFIG_PATH = Path(__file__).with_name("query_filter.yaml")
 
-# Teto de caracteres que as expressões da whitelist enxergam. O `re` do Python não
-# tem timeout, e uma expressão mal escrita na configuração pode entrar em
-# backtracking catastrófico sobre uma entrada longa. Query de busca legítima fica
-# muito abaixo disto. A blacklist não usa regex e sempre olha o texto inteiro.
-WHITELIST_MAX_CHARS = 1000
-
 REASON_BLACKLIST = "blacklist"
-REASON_WHITELIST = "whitelist"
 REASON_SEM_ASSUNTO = "sem_assunto"
 
 # Ids das regras do `SemAssuntoFilter`, na ordem em que são avaliadas. Vão em
@@ -122,26 +115,6 @@ class BlacklistFilter:
 
     def __repr__(self) -> str:
         return f"BlacklistFilter(termos={len(self._terms)})"
-
-
-class WhitelistFilter:
-    """Só deixa passar a query que casa com alguma expressão (`re.search` sobre o
-    texto normalizado)."""
-
-    def __init__(self, patterns: Iterable[str]):
-        self._patterns = tuple(_compilar(p) for p in patterns if p.strip())
-
-    def __bool__(self) -> bool:
-        return bool(self._patterns)
-
-    def check(self, query: str) -> FilterDecision:
-        texto = normalizar(query)[:WHITELIST_MAX_CHARS]
-        if any(pattern.search(texto) for pattern in self._patterns):
-            return ALLOWED
-        return FilterDecision(False, REASON_WHITELIST, None)
-
-    def __repr__(self) -> str:
-        return f"WhitelistFilter(expressoes={len(self._patterns)})"
 
 
 class CompositeFilter:
@@ -299,10 +272,7 @@ class SearchFilter:
       passasse a enviá-lo sempre;
     - o eleitoral avalia o tema composto (`compor_tema`), o mesmo texto que vai
       para a busca. A blacklist veta um termo em qualquer um dos dois, então o
-      contexto não vira um jeito de levar o tema proibido à busca; a whitelist
-      casa se o composto casar, porque a query-fragmento ("Documentos") só tem
-      sentido com o contexto, e exigir que ela case sozinha recusaria toda
-      chamada com query curta assim que a whitelist fosse preenchida.
+      contexto não vira um jeito de levar o tema proibido à busca.
     """
 
     def __init__(self, eleitoral: QueryFilter, sem_assunto: QueryFilter | None = None):
@@ -332,7 +302,7 @@ def _normalizados(textos: Iterable[str]) -> frozenset[str]:
     return frozenset(t for t in (normalizar(texto) for texto in textos) if t)
 
 
-def _compilar(pattern: str, campo: str = "whitelist") -> re.Pattern[str]:
+def _compilar(pattern: str, campo: str) -> re.Pattern[str]:
     try:
         return re.compile(pattern)
     except re.error as erro:
@@ -341,29 +311,16 @@ def _compilar(pattern: str, campo: str = "whitelist") -> re.Pattern[str]:
         ) from erro
 
 
-def build_query_filter(
-    whitelist: Iterable[str], blacklist: Iterable[str]
-) -> QueryFilter:
-    """Escolhe a estratégia pelas listas preenchidas.
-
-    A blacklist vem primeiro no composto: quando as duas barrariam, o motivo
-    registrado é o termo específico, mais útil para revisar falso positivo.
-    """
-    white = WhitelistFilter(whitelist)
+def build_query_filter(blacklist: Iterable[str]) -> QueryFilter:
+    """Escolhe a estratégia pela blacklist: preenchida ou vazia."""
     black = BlacklistFilter(blacklist)
-    if white and black:
-        return CompositeFilter([black, white])
-    if white:
-        return white
-    if black:
-        return black
-    return AllowAllFilter()
+    return black if black else AllowAllFilter()
 
 
 def lista_de_textos(valor: object, campo: str) -> list[str]:
-    """Valida uma lista de textos lida do YAML; `domain_blacklist` usa também.
+    """Valida uma lista de textos lida do YAML; `domain_filter` usa também.
 
-    Chave vazia no YAML (`whitelist:`) chega como `None` e vale lista vazia.
+    Chave vazia no YAML (`termos:`) chega como `None` e vale lista vazia.
     """
     if valor is None:
         return []
@@ -419,15 +376,18 @@ def load_query_filter(path: Path = CONFIG_PATH) -> SearchFilter:
     """Lê o YAML e monta o filtro. Arquivo malformado levanta `ValueError`.
 
     Falhar no boot é deliberado: o arquivo é versionado e coberto por teste, então
-    erro aqui é bug de PR. Ignorar silenciosamente uma expressão inválida
-    deixaria a whitelist mais restritiva do que o revisado; ignorar o arquivo
-    inteiro desligaria o filtro sem ninguém perceber.
+    erro aqui é bug de PR. Ignorar silenciosamente uma entrada inválida
+    deixaria o filtro diferente do revisado; ignorar o arquivo inteiro o
+    desligaria sem ninguém perceber.
     """
     dados = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if not isinstance(dados, dict):
         raise ValueError(f"{path.name}: o conteúdo deve ser um mapa.")
-
-    whitelist = lista_de_textos(dados.get("whitelist"), "whitelist")
+    if "whitelist" in dados:
+        raise ValueError(
+            f"{path.name}: `whitelist` não existe mais aqui. A whitelist é de "
+            "domínios das fontes, em domain_filter.yaml (CHATR-453)."
+        )
 
     secoes = dados.get("blacklist") or {}
     if not isinstance(secoes, dict):
@@ -439,7 +399,7 @@ def load_query_filter(path: Path = CONFIG_PATH) -> SearchFilter:
     ]
 
     query_filter = SearchFilter(
-        eleitoral=build_query_filter(whitelist, blacklist),
+        eleitoral=build_query_filter(blacklist),
         sem_assunto=build_sem_assunto_filter(dados.get("sem_assunto")),
     )
     logger.info(f"Filtro de query do google_search: {query_filter!r}")

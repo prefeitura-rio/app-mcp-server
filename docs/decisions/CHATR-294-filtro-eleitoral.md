@@ -6,6 +6,8 @@
 **Status:** implementado, aguardando revisão de código e aprovação da lista
 **Incidente de origem:** conversa de 09/10/2026 em que o chatbot informou o número eleitoral de um candidato à Presidência e disse não encontrar o do outro (relatório anexado ao card).
 
+> **Atualização de 03/12/2026 ([CHATR-453](CHATR-453-whitelist-de-dominios.md)):** a whitelist de temas em regex (D2 a D4 e D14) saiu sem nunca ter sido preenchida. A whitelist agora é de domínios das fontes, em `domain_filter.yaml`. O filtro de query ficou só com a blacklist de termos e o filtro sem assunto.
+
 ---
 
 ## Resumo
@@ -43,6 +45,8 @@ Artefatos:
 
 ### D2. Whitelist e blacklist coexistem; a blacklist sempre pode vetar
 
+> Substituída pelo CHATR-453 na parte da whitelist: o filtro de query ficou só com a blacklist. A mesma precedência vale agora para os domínios das fontes (D4 do CHATR-453).
+
 **Decisão:**
 
 | Configuração | Comportamento |
@@ -58,12 +62,16 @@ Artefatos:
 
 ### D3. Whitelist em regex; blacklist por palavra inteira, sem regex
 
+> A whitelist em regex saiu (CHATR-453). A parte da blacklist continua valendo.
+
 **Decisão:** a whitelist é genérica e usa expressões regulares, para autorizar variações dos temas permitidos. A blacklist corta termos específicos. Ela compara palavra inteira, depois de normalizar o texto: minúsculas, sem acento, sem pontuação e sem caracteres invisíveis.
 **Alternativa descartada:** "contém" por substring.
 **Motivo:** substring barraria serviço essencial. "celular" contém "lula", "tomar" contém "omar" e "cadunico" contém "cadu".
 **Decidido por:** Mauro.
 
 ### D4. Começar só com a blacklist
+
+> A whitelist de temas nunca foi preenchida e saiu (CHATR-453).
 
 **Decisão:** a whitelist entra vazia. A lista de temas permitidos ainda não está disponível, e a previsão é de alguns dias.
 **Decidido por:** time.
@@ -193,6 +201,8 @@ As queries abaixo não são eleitorais e **continuam barradas**. Resolver qualqu
 
 ### D14. Configuração malformada impede o pod de subir
 
+> A regex da whitelist saiu (CHATR-453). Uma chave `whitelist` no `query_filter.yaml` agora também impede o pod de subir.
+
 **Decisão:** YAML inválido ou regex inválida na whitelist impedem o pod de subir. O teste unitário carrega o arquivo real, então esse erro aparece no CI, antes do deploy.
 **Motivo:**
 - Ignorar uma expressão inválida em silêncio deixaria a whitelist diferente da que foi revisada.
@@ -221,7 +231,7 @@ O dataset rotulado ([`dataset.csv`](../../src/tests/e2e/filtro_query/dataset.csv
 ## Limitações conhecidas
 
 - **Pronome e número sem contexto passam.** Exemplos: "Qual o número dele?", "13 ou 22?", "em quem você vota?". Nenhum termo identifica o tema, e quem trata esses casos são as camadas 1 e 2, porque só o agente tem a conversa.
-- **Uma grafia nova escapa** até ser listada ou até a whitelist em regex entrar.
+- **Uma grafia nova escapa** até ser listada. A whitelist em regex, que resolveria isso, saiu sem ter entrado (CHATR-453).
 
 ## Pendências
 
@@ -230,4 +240,4 @@ O dataset rotulado ([`dataset.csv`](../../src/tests/e2e/filtro_query/dataset.csv
 | Validação de negócio da lista de candidatos (D6) | A definir | Deploy em produção |
 | RJ: Douglas Ruas foi declarado eleito em 10/10, mas havia recurso do Eduardo Paes. Se houver 2º turno no RJ, os dois entram na lista, e bloquear "Eduardo Paes" no bot da Prefeitura exige decisão própria | A definir | Nada, por enquanto |
 | Definir o que acontece com a blacklist depois da eleição de 25/10: candidatos e termos ficam, saem ou são revistos | Área demandante, depois da eleição | Nada, por enquanto |
-| Conteúdo da whitelist. Ainda não foi entregue. Quando chegar, entra por PR no `query_filter.yaml` e exige uma nova versão da aplicação, porque as listas são lidas só na subida do pod (D5, D14) | Área demandante | Nada, por enquanto |
+| ~~Conteúdo da whitelist~~. Substituída pela whitelist de domínios do [CHATR-453](CHATR-453-whitelist-de-dominios.md) | — | — |
