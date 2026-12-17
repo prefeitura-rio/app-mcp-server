@@ -303,14 +303,16 @@ BIGQUERY_BATCH_MAX_BUFFERED_ROWS = int(
 )
 # Tamanho do pool de threads dedicado às escritas (log/alerta e drain
 # da DLQ). Mesmo motivo do pool de leitura: o retry com backoff de
-# `insert_rows_json_with_retry_and_dlq` segura a thread em `time.sleep`, e no
+# `_insert_rows_json_raw` segura a thread entre as tentativas, e no
 # executor default essas threads são as mesmas que atendem qualquer outra
 # chamada bloqueante do app. Pequeno de propósito — escrita é assíncrona ao
 # usuário e não precisa de paralelismo alto.
 BIGQUERY_WRITE_MAX_WORKERS = int(
     getenv_or_action("BIGQUERY_WRITE_MAX_WORKERS", default="4", action="ignore")
 )
-# Teto de tempo de cada chamada de insert. Sem ele, o `insert_rows_json` herda
+# Prazo de cada operação de socket do insert (conectar, cada leitura): não é
+# teto da chamada inteira, uma resposta que chega aos poucos passa dele. Ainda
+# assim é indispensável. Sem ele, o `insert_rows_json` herda
 # o default do transporte e pode não voltar — o que é grave num ponto
 # específico: o flush de encerramento roda dentro do handler de sinal, e uma
 # chamada pendurada ali segura o processo até o Kubernetes perder a paciência e
@@ -322,7 +324,8 @@ BIGQUERY_WRITE_MAX_WORKERS = int(
 BIGQUERY_WRITE_TIMEOUT_SECONDS = float(
     getenv_or_action("BIGQUERY_WRITE_TIMEOUT_SECONDS", default="10.0", action="ignore")
 )
-# Teto por chamada no flush de encerramento — mais curto que o normal porque o
+# Teto do flush de encerramento inteiro, com as tabelas em paralelo, e de cada
+# chamada dentro dele — mais curto que o normal porque o
 # orçamento ali é o `terminationGracePeriod` do pod, não a vontade de escrever.
 # Uma tentativa que estoura o prazo cai na DLQ, que é recuperável.
 BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS = float(
@@ -330,12 +333,10 @@ BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS = float(
         "BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS", default="5.0", action="ignore"
     )
 )
-# Prazo, no encerramento, para o que já foi submetido ao pool de escrita chegar
-# ao buffer antes de o flush final acontecer. Sem esta espera, uma linha que
-# ficou na fila do executor e ainda não começou a rodar é cancelada junto com o
-# pool: ela não está no buffer (logo, o flush não a alcança) nem na DLQ (que só
-# recebe o que chegou a falhar no BigQuery). Seria a mesma perda silenciosa que
-# o CHATR-103 existe para eliminar, um passo depois de toda a proteção.
+# Prazo, no encerramento, para o pool de escrita e a thread de flush terminarem o
+# que têm em mãos antes do flush final. O que não terminar não se perde: job que
+# não começou é executado pelo encerramento, e lote preso num insert vai à DLQ.
+# A espera existe para reduzir duplicata, não para evitar perda (CHATR-103, D22).
 #
 # Teto próprio, e não `BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS`, porque os orçamentos
 # são de naturezas diferentes: aquele mede uma chamada de rede, este mede o

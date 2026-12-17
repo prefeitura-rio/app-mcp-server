@@ -141,12 +141,11 @@ spec:
       # lifespan de `src/app.py` não roda em SIGTERM, então o `preStop: sleep
       # 10` do container acima é quem dá tempo de o Endpoint/mesh parar de
       # rotear tráfego novo para o pod antes do sinal chegar ao processo.
-      # Depois do SIGTERM, `src/utils/bigquery.py` drena o buffer de escrita
-      # de forma síncrona com teto de BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS (5s)
-      # por chamada de insert, uma por tabela em buffer — estourar o grace
-      # period significa SIGKILL no meio do flush e perder a rede da DLQ que
-      # o CHATR-103 construiu. 60s cobre os dois: 10s de preStop + até 20s de
-      # flush (pior caso observável) com folga.
+      # Depois do SIGTERM, `BigQueryWriter.stop()` (`src/utils/bq_writer.py`)
+      # encerra a escrita do BigQuery em 5 etapas com teto: pior caso de ~26s,
+      # ~36s com os 10s de preStop (a conta está em `k8s/prod/resources.yaml`).
+      # Estourar o grace period significa SIGKILL no meio do flush e perder a
+      # rede da DLQ que o CHATR-103 construiu. 60s cobre os dois com folga.
       terminationGracePeriodSeconds: 60
 
 ---

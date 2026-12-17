@@ -380,6 +380,41 @@ def test_estouro_do_teto_da_dlq_e_logado_como_critico(monkeypatch, app_context):
     assert criticos and "DESCARTADOS" in criticos[0]
 
 
+def _dlq_indisponivel(monkeypatch, module):
+    """Redis fora e arquivo que não grava."""
+
+    def _disco_cheio(*_):
+        raise OSError("disco sintético cheio")
+
+    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: None)
+    monkeypatch.setattr(module, "_anexar_com_teto", _disco_cheio)
+
+
+def test_dlq_sem_redis_nem_arquivo_levanta_e_nao_conta_a_linha(monkeypatch):
+    """Sem a exceção, o encerramento contaria como salvo o que se perdeu."""
+    module = _carregar_bigquery(monkeypatch, "bq_dlq_indisponivel")
+    _dlq_indisponivel(monkeypatch, module)
+
+    with pytest.raises(module.DlqIndisponivelError):
+        module._persist_to_dlq("proj.ds.tbl", [{"a": 1}], "falhou")
+
+    assert module.get_bigquery_write_metrics()["rows_to_dlq"] == 0
+
+
+def test_insert_com_dlq_indisponivel_propaga_a_falha_do_insert(monkeypatch):
+    """Quem chamou precisa saber por que a escrita falhou, não por que a DLQ falhou."""
+    module = _carregar_bigquery(monkeypatch, "bq_dlq_indisponivel_insert")
+    _dlq_indisponivel(monkeypatch, module)
+
+    def _bigquery_fora(*_args, **_kwargs):
+        raise RuntimeError("BigQuery sintético fora")
+
+    monkeypatch.setattr(module, "_insert_rows_json_raw", _bigquery_fora)
+
+    with pytest.raises(RuntimeError, match="BigQuery sintético fora"):
+        module.insert_rows_json_with_retry_and_dlq("proj.ds.tbl", [{"a": 1}])
+
+
 @pytest.mark.parametrize(
     "nome, esperado",
     [
@@ -527,6 +562,23 @@ def test_falha_transitoria_mantem_o_item_na_fila(monkeypatch, app_context):
     resumo = module._replay_dlq_redis(limite=10)
 
     assert resumo["itens"] == 0
+    assert resumo["erros"]
+    assert len(redis.listas["bq_dlq:proj.ds.tbl"]) == 1, "o item foi perdido"
+
+
+def test_replay_interrompido_pelo_encerramento_deixa_o_item_na_fila(
+    monkeypatch, app_context
+):
+    """No encerramento o replay desiste na primeira falha, sem tirar nada da DLQ."""
+    module = _carregar_bigquery(monkeypatch, "bq_replay_encerrando")
+    chamadas = _espionar_bigquery(monkeypatch, module, erro=ServiceUnavailable("503"))
+    redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq()]})
+    app_context.redis_sync = redis
+    module._writer._encerrando.set()
+
+    resumo = module._replay_dlq_redis(limite=10)
+
+    assert len(chamadas) == 1, "insistiu depois de o encerramento começar"
     assert resumo["erros"]
     assert len(redis.listas["bq_dlq:proj.ds.tbl"]) == 1, "o item foi perdido"
 
@@ -996,7 +1048,7 @@ def _cliente_real(monkeypatch, module, responder):
     # só um compara relógio falso com real, e todo retry se esgota na hora.
     monkeypatch.setattr(retry_unary, "time", relogio)
     monkeypatch.setattr(retry_base, "time", relogio)
-    monkeypatch.setattr(module, "_time", relogio)
+    monkeypatch.setattr(module._writer, "esperar_backoff", relogio.sleep)
     return relogio, requisicoes
 
 
@@ -1060,7 +1112,10 @@ def test_bigquery_fora_chega_a_dlq_dentro_do_teto(monkeypatch):
 def test_encerramento_com_bigquery_fora_faz_uma_requisicao_por_tabela(
     monkeypatch, rede, duracao
 ):
-    """O defeito que prendia o SIGTERM até o SIGKILL, com a DLQ ainda vazia."""
+    """O defeito que prendia o SIGTERM até o SIGKILL, com a DLQ ainda vazia.
+
+    O relógio falso soma o tempo das duas tabelas; de verdade elas vão em paralelo.
+    """
     module = _carregar_bigquery(
         monkeypatch,
         "bq_teto_encerramento",
@@ -1659,6 +1714,74 @@ def test_encerramento_espera_a_fila_do_pool_antes_do_flush(monkeypatch):
     assert {"id": "na-fila"} in linhas, (
         "a linha que estava na fila do pool não chegou ao BigQuery"
     )
+
+
+@pytest.mark.parametrize("caminho", ["resposta", "alerta_grave", "fila_do_cor"])
+@pytest.mark.asyncio
+async def test_escrita_em_background_presa_na_fila_do_pool_nao_se_perde(
+    monkeypatch, caminho
+):
+    """Os três `save_*_background` submetem pelo writer, não pelo pool cru.
+
+    Com o pool preso além do prazo, só o registro de jobs sabe que a escrita
+    existe: a linha não chegou ao buffer nem ao BigQuery.
+    """
+    import asyncio
+
+    module = _carregar_bigquery(
+        monkeypatch,
+        "bq_jobs_com_dono",
+        ENVIRONMENT="teste",
+        BIGQUERY_WRITE_MAX_WORKERS=1,
+        BIGQUERY_SHUTDOWN_DRAIN_SECONDS=0.05,
+    )
+    chamadas = _espionar_bigquery(monkeypatch, module)
+    travar = threading.Event()
+    module._get_write_executor().submit(travar.wait, 10)
+
+    alerta = {
+        "alert_id": "alerta-sintetico",
+        "user_id": "usuario-sintetico",
+        "alert_type": "alagamento",
+        "severity": "critica",
+        "description": "descricao sintetica",
+        "address": "endereco sintetico",
+        "latitude": 0.0,
+        "longitude": 0.0,
+        "timestamp": "2026-01-01T00:00:00",
+        "environment": "teste",
+    }
+    if caminho == "resposta":
+        escrita = module.save_response_in_bq_background(
+            {"a": 1}, "endpoint-sintetico", "ds", "tbl", "teste"
+        )
+    elif caminho == "alerta_grave":
+        escrita = module.save_cor_alert_in_bq_background(**alerta)
+    else:
+        escrita = module.save_cor_alert_to_queue_background(**alerta)
+    task = asyncio.create_task(escrita)
+    await asyncio.sleep(0)
+
+    module._writer.stop()
+    travar.set()
+    await asyncio.wait_for(task, 5)
+
+    assert sum(len(linhas) for _, linhas in chamadas) == 1
+
+
+def test_span_so_diz_duravel_quando_a_escrita_direta_foi_confirmada(monkeypatch):
+    """No encerramento a escrita direta vai ao buffer: ainda pode acabar na DLQ."""
+    module = _carregar_bigquery(monkeypatch, "bq_span_duravel")
+    _espionar_bigquery(monkeypatch, module)
+    atributos = {}
+    span = types.SimpleNamespace(set_attribute=atributos.__setitem__)
+
+    module._gravar_linha("proj.ds.tbl", {"i": 1}, use_batch=False, span=span)
+    assert atributos["bigquery.durable"] is True
+
+    module._writer._encerrando.set()
+    module._gravar_linha("proj.ds.tbl", {"i": 2}, use_batch=False, span=span)
+    assert atributos["bigquery.durable"] is False
 
 
 def test_dreno_do_pool_respeita_o_prazo(monkeypatch):

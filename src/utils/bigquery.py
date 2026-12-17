@@ -11,7 +11,7 @@ import uuid
 # `time` (o módulo) sob alias porque `datetime.time` (a classe) já ocupa o nome
 # neste módulo — ver o import de `datetime` mais abaixo e `_normalize_bq_value`.
 import time as _time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, ThreadPoolExecutor
 from decimal import Decimal
 import google.auth
 from google.cloud import bigquery
@@ -142,13 +142,12 @@ def _writer_config() -> WriterConfig:
 
 
 # Atribuída uma única vez, como `_metrics` em `src/observability/metrics.py`. As
-# lambdas resolvem o nome na hora da chamada: as duas funções são definidas mais
-# abaixo, e os testes as substituem no módulo.
+# lambdas resolvem o nome na hora da chamada: as funções são definidas mais
+# abaixo, e os testes as substituem no módulo. O insert vai sem DLQ: quem a grava
+# é o writer, pelo registro em voo (ver `BigQueryWriter._gravar`).
 _writer = BigQueryWriter(
     config=_writer_config(),
-    inserir=lambda *args, **kwargs: insert_rows_json_with_retry_and_dlq(
-        *args, **kwargs
-    ),
+    inserir=lambda *args, **kwargs: _insert_rows_json_raw(*args, **kwargs),
     persistir_dlq=lambda *args: _persist_to_dlq(*args),
 )
 
@@ -169,8 +168,16 @@ def get_bigquery_write_metrics() -> dict:
 
 
 def _get_write_executor() -> ThreadPoolExecutor:
-    """Pool de threads das escritas (ver `BigQueryWriter.executor`)."""
+    """Pool de escrita para a manutenção da DLQ (ver `BigQueryWriter.executor`).
+
+    Quem grava linha usa `_get_save_executor`.
+    """
     return _writer.executor
+
+
+def _get_save_executor() -> Executor:
+    """O mesmo pool, com registro: o job não se perde na fila no encerramento."""
+    return _writer.executor_de_jobs
 
 
 def _get_sync_redis_client():
@@ -388,6 +395,10 @@ def _expirar_arquivos_dlq() -> None:
         )
 
 
+class DlqIndisponivelError(Exception):
+    """Nem o Redis nem o arquivo aceitaram o item da DLQ."""
+
+
 def _persist_to_dlq(
     table_full_name: str, json_data: List[dict], error_msg: str
 ) -> None:
@@ -397,6 +408,11 @@ def _persist_to_dlq(
     Priority:
     1. Redis (reuses process-wide singleton client)
     2. Local .jsonl file under DATA_DIR/bq_dlq/ (always has a safe default path)
+
+    Levanta `DlqIndisponivelError` se não gravou em nenhum dos dois. Sem isso, o
+    `BigQueryWriter` tiraria o lote do registro e o resumo do encerramento o
+    contaria como salvo; com a exceção, o lote fica e é contado como perdido.
+    `rows_to_dlq` só conta o que foi gravado.
 
     A gravação no Redis leva teto de itens e validade junto, na mesma pipeline.
     O teto protege a instância — que é compartilhada com o cache de queries — de
@@ -411,7 +427,6 @@ def _persist_to_dlq(
         "payload": json_data,
     }
     serialized = json.dumps(dlq_item, cls=CustomJSONEncoder)
-    _bump_metric("rows_to_dlq", len(json_data))
 
     pushed = False
     try:
@@ -442,12 +457,19 @@ def _persist_to_dlq(
         try:
             dlq_file = _dlq_file_path(table_full_name)
             _anexar_com_teto(dlq_file, serialized, table_full_name)
+            pushed = True
             logger.error(
                 f"Falha definitiva de escrita no BigQuery ({table_full_name}). "
                 f"{len(json_data)} registro(s) salvos na DLQ em arquivo ({dlq_file}). Erro: {error_msg}"
             )
         except Exception as file_err:
             logger.error(f"CRÍTICO: Falha ao salvar DLQ em arquivo: {file_err}")
+
+    if not pushed:
+        raise DlqIndisponivelError(
+            f"DLQ indisponível para {table_full_name}: Redis e arquivo falharam."
+        )
+    _bump_metric("rows_to_dlq", len(json_data))
 
 
 class BigQueryRowRejectedError(Exception):
@@ -493,9 +515,11 @@ def _insert_rows_json_raw(
     chamada pendurada ali segura o processo até o SIGKILL, que é exatamente a
     perda que a DLQ existe para evitar.
 
-    E ele sozinho não é teto (CHATR-499): vale por requisição HTTP, e o retry
-    padrão da lib repete a requisição por até 10 minutos. Por isso o `retry` vai
-    sempre explícito:
+    E ele sozinho não é teto (CHATR-499). Vale por operação de socket (conectar,
+    cada leitura), não pela requisição: uma resposta que chega aos poucos passa
+    dele. E o retry padrão da lib repete a requisição por até 10 minutos. Por
+    isso o `retry` vai sempre explícito, e o flush de encerramento ainda roda em
+    thread com prazo próprio (`BigQueryWriter._flush_final`):
 
     - na operação normal, o retry da lib continua, limitado ao mesmo `timeout`.
       Uma tentativa nossa dura no máximo o `timeout` mais a última requisição;
@@ -547,7 +571,8 @@ def _insert_rows_json_raw(
             if _e_falha_permanente(e):
                 break
             if attempt < max_retries:
-                _time.sleep(initial_delay * (2 ** (attempt - 1)))
+                if _writer.esperar_backoff(initial_delay * (2 ** (attempt - 1))):
+                    break  # encerrando: a DLQ agora vale mais que insistir
 
     raise last_exception
 
@@ -575,7 +600,9 @@ def insert_rows_json_with_retry_and_dlq(
             requisicao_unica=requisicao_unica,
         )
     except Exception as e:
-        _persist_to_dlq(table_full_name, json_data, str(e))
+        # A falha da DLQ já saiu no log; quem chamou precisa é da falha do insert.
+        with contextlib.suppress(DlqIndisponivelError):
+            _persist_to_dlq(table_full_name, json_data, str(e))
         raise
 
 
@@ -616,9 +643,9 @@ def _gravar_linha(table_full_name: str, row: dict, use_batch: bool, span=None) -
         if span is not None:
             span.set_attribute("bigquery.durable", False)
     else:
-        insert_rows_json_with_retry_and_dlq(table_full_name, [row])
+        confirmada = _writer.gravar_direto(table_full_name, row)
         if span is not None:
-            span.set_attribute("bigquery.durable", True)
+            span.set_attribute("bigquery.durable", confirmada)
 
 
 def _tamanho_do_valor_da_resposta(valor) -> dict:
@@ -721,7 +748,7 @@ async def save_response_in_bq_background(
         loop = asyncio.get_running_loop()
         await run_in_executor_with_context(
             loop,
-            _get_write_executor(),
+            _get_save_executor(),
             save_response_in_bq,
             data,
             endpoint,
@@ -884,7 +911,7 @@ async def save_cor_alert_in_bq_background(
         loop = asyncio.get_running_loop()
         await run_in_executor_with_context(
             loop,
-            _get_write_executor(),
+            _get_save_executor(),
             save_cor_alert_in_bq,
             alert_id,
             user_id,
@@ -979,7 +1006,7 @@ async def save_cor_alert_to_queue_background(
         loop = asyncio.get_running_loop()
         await run_in_executor_with_context(
             loop,
-            _get_write_executor(),
+            _get_save_executor(),
             save_cor_alert_to_queue,
             alert_id,
             user_id,
