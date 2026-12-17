@@ -26,9 +26,8 @@ def _context(tool_name: str, arguments: dict | None = None):
 
 
 @pytest.fixture(autouse=True)
-def _reset(monkeypatch):
+def _reset():
     metrics.reset_for_tests()
-    monkeypatch.setattr(tracing, "_tracing_enabled", False)
     yield
     metrics.reset_for_tests()
 
@@ -39,7 +38,6 @@ def span_exporter(monkeypatch):
     exporter = InMemorySpanExporter()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(tracing, "get_tracer", lambda: provider.get_tracer("test"))
-    monkeypatch.setattr(tracing, "_tracing_enabled", True)
     return exporter
 
 
@@ -62,7 +60,7 @@ def _points(reader: InMemoryMetricReader, metric_name: str) -> list:
 
 @pytest.mark.asyncio
 async def test_passthrough_quando_nada_esta_habilitado():
-    middleware = tracing.ToolCallTracingMiddleware()
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing())
     chamado = []
 
     async def call_next(ctx):
@@ -77,7 +75,7 @@ async def test_passthrough_quando_nada_esta_habilitado():
 
 @pytest.mark.asyncio
 async def test_apenas_metricas_habilitadas_nao_cria_span(monkeypatch, metrics_reader):
-    middleware = tracing.ToolCallTracingMiddleware()
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing())
 
     def _explode():
         raise AssertionError("não deveria criar tracer sem tracing habilitado")
@@ -98,7 +96,7 @@ async def test_apenas_metricas_habilitadas_nao_cria_span(monkeypatch, metrics_re
 
 @pytest.mark.asyncio
 async def test_tracing_habilitado_cria_span_com_atributos_esperados(span_exporter):
-    middleware = tracing.ToolCallTracingMiddleware()
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
 
     async def call_next(ctx):
         return {"ok": True}
@@ -117,7 +115,7 @@ async def test_tracing_habilitado_cria_span_com_atributos_esperados(span_exporte
 async def test_falha_na_tool_marca_span_e_metrica_como_erro(
     span_exporter, metrics_reader
 ):
-    middleware = tracing.ToolCallTracingMiddleware()
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
 
     async def call_next(ctx):
         raise ValueError("boom")
@@ -137,7 +135,7 @@ async def test_falha_na_tool_marca_span_e_metrica_como_erro(
 
 @pytest.mark.asyncio
 async def test_trabalho_ativo_e_contabilizado_durante_a_execucao(metrics_reader):
-    middleware = tracing.ToolCallTracingMiddleware()
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing())
     observado_durante_execucao = {}
 
     async def call_next(ctx):
@@ -159,7 +157,7 @@ async def test_metrica_de_tool_call_nunca_carrega_user_id(
 ):
     """O span pode ter `mcp.tool.user_id` (consumido em ferramenta de trace,
     fora do escopo desta task); a métrica agregada NUNCA pode."""
-    middleware = tracing.ToolCallTracingMiddleware()
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
 
     async def call_next(ctx):
         return {"ok": True}
@@ -172,3 +170,26 @@ async def test_metrica_de_tool_call_nunca_carrega_user_id(
     for point in calls:
         assert set(point.attributes.keys()) == {"mcp.tool.name", "status"}
         assert "5521999999999" not in str(point.attributes)
+
+
+@pytest.mark.asyncio
+async def test_middleware_le_o_enabled_da_instancia_que_recebeu(span_exporter):
+    """O que liga o span é a instância do construtor, não estado de módulo.
+
+    O mesmo `call_next`, duas instâncias: só a habilitada gera span.
+    """
+    desligada = tracing.Tracing()
+    ligada = tracing.Tracing(enabled=True)
+
+    async def call_next(ctx):
+        return {"ok": True}
+
+    await tracing.ToolCallTracingMiddleware(desligada).on_call_tool(
+        _context("calculator_add"), call_next
+    )
+    assert span_exporter.get_finished_spans() == ()
+
+    await tracing.ToolCallTracingMiddleware(ligada).on_call_tool(
+        _context("calculator_add"), call_next
+    )
+    assert len(span_exporter.get_finished_spans()) == 1

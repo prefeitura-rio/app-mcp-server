@@ -29,6 +29,18 @@ telemetria (OTel/coletor). `evaluate_readiness()` não importa
 independente da disponibilidade do coletor SigNoz, com ou sem tracing/
 métricas habilitados.
 
+Onde mora o estado (CHATR-150, decisão D4 de
+`docs/decisions/CHATR-146-estado-global.md`): o flag é um `ReadinessState`,
+uma instância por `AppContext` (`AppContext.get_readiness()`), e o uptime sai
+do `started_at` do mesmo contexto. `set_ready`/`is_ready`/`uptime_seconds`
+seguem como a API pública e resolvem o contexto vigente a cada chamada: o
+`create_app()` roda no import e já chama `set_ready(True)`, antes de o lifespan
+instalar o contexto do processo, então nada aqui captura contexto no registro.
+Com lifespan, o contexto nasce na entrada dele e o uptime conta a partir daí.
+Sem lifespan (`mcp.run()` local, scripts, testes), conta desde que o contexto
+de processo foi criado por `get_app_context()` — na prática, a primeira
+chamada a `set_ready`/`is_ready` ou aos recursos do contexto.
+
 Sobre o encerramento: `set_ready(False)` é chamado ao sair do lifespan, mas
 esse caminho NÃO é percorrido em SIGTERM — a uvicorn restaura o handler
 original do sinal e o re-emite ao fim de `serve()`, matando o processo antes
@@ -42,11 +54,9 @@ import asyncio
 import time
 from typing import Optional, Tuple
 
+from src.context import get_app_context
 from src.utils.infisical import getenv_or_action
 from src.utils.log import logger
-
-_ready = False
-_started_at = time.monotonic()
 
 
 def _env_float(name: str, default: float) -> float:
@@ -69,19 +79,43 @@ REASON_STARTING = "starting"
 REASON_REDIS_UNAVAILABLE = "redis_unavailable"
 
 
+class ReadinessState:
+    """Flag de prontidão do processo: "o startup terminou?".
+
+    Começa não pronto. Uma instância por `AppContext`
+    (`AppContext.get_readiness()`). O código de produção passa por
+    `set_ready`/`is_ready`, abaixo, que resolvem o contexto vigente; um teste
+    de unidade pode instanciá-la direto.
+    """
+
+    def __init__(self) -> None:
+        self._ready = False
+
+    def set_ready(self, value: bool) -> None:
+        self._ready = value
+
+    def is_ready(self) -> bool:
+        return self._ready
+
+
 def set_ready(value: bool) -> None:
     """Marca o processo como pronto (fim do startup) ou não (shutdown)."""
-    global _ready
-    _ready = value
+    get_app_context().get_readiness().set_ready(value)
 
 
 def is_ready() -> bool:
     """Prontidão de processo, sem I/O — usada por `checks.py`/diagnóstico."""
-    return _ready
+    return get_app_context().get_readiness().is_ready()
 
 
 def uptime_seconds() -> int:
-    return int(time.monotonic() - _started_at)
+    """Segundos desde o start do servidor, medidos no `started_at` do contexto.
+
+    Não é o tempo desde o import deste módulo: os imports pesados do projeto
+    (langgraph, geopandas, pandas, crawl4ai) acontecem antes do start e não
+    contam. Ver o docstring do módulo para o que vale sem lifespan.
+    """
+    return int(time.monotonic() - get_app_context().started_at)
 
 
 async def _redis_reachable() -> bool:

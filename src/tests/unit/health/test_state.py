@@ -32,6 +32,79 @@ def _restore_ready_state():
     state.set_ready(original)
 
 
+# --------------------------------------------------------------------------
+# ReadinessState e uptime (CHATR-150)
+# --------------------------------------------------------------------------
+
+
+def test_readiness_state_nasce_nao_pronto():
+    assert state.ReadinessState().is_ready() is False
+
+
+def test_readiness_state_alterna_entre_pronto_e_nao_pronto():
+    estado = state.ReadinessState()
+
+    estado.set_ready(True)
+    assert estado.is_ready() is True
+
+    estado.set_ready(False)
+    assert estado.is_ready() is False
+
+
+def test_instancias_de_readiness_nao_compartilham_estado():
+    pronta = state.ReadinessState()
+    intacta = state.ReadinessState()
+
+    pronta.set_ready(True)
+
+    assert intacta.is_ready() is False
+
+
+def test_set_ready_grava_na_instancia_do_contexto(app_context):
+    assert state.is_ready() is False
+
+    state.set_ready(True)
+
+    assert app_context.get_readiness().is_ready() is True
+    assert state.is_ready() is True
+
+
+def test_contexto_novo_nao_herda_a_prontidao_do_anterior(app_context):
+    """O que o `global _ready` não conseguia: um contexto novo começa limpo."""
+    from src.context import AppContext, set_app_context
+
+    state.set_ready(True)
+
+    novo = AppContext()
+    anterior = set_app_context(novo)
+    try:
+        assert state.is_ready() is False
+    finally:
+        set_app_context(anterior)
+
+    assert state.is_ready() is True
+
+
+def test_uptime_parte_do_started_at_do_contexto(app_context):
+    """Não é o tempo desde o import do módulo: sai do `started_at` do contexto."""
+    app_context.started_at = time.monotonic() - 120
+
+    assert 120 <= state.uptime_seconds() < 125
+
+
+def test_uptime_segue_o_contexto_vigente(app_context):
+    from src.context import AppContext, set_app_context
+
+    app_context.started_at = time.monotonic() - 3600
+    assert state.uptime_seconds() >= 3600
+
+    anterior = set_app_context(AppContext())
+    try:
+        assert state.uptime_seconds() < 5
+    finally:
+        set_app_context(anterior)
+
+
 @pytest.fixture
 def fake_env_prod(monkeypatch):
     env = types.SimpleNamespace(IS_LOCAL=False)

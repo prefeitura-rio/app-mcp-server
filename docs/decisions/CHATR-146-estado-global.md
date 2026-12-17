@@ -130,6 +130,15 @@ Para [state.py](../../src/health/state.py), [external_tables.py](../../src/healt
 
 **Bug embutido a corrigir de passagem:** `_started_at = time.monotonic()` em [state.py:22](../../src/health/state.py#L22) é avaliado no import, então `uptime_seconds()` mede o tempo desde o *import do módulo*, não desde o start do servidor. A diferença é pequena hoje, mas os imports pesados deste projeto (langgraph, geopandas, pandas, crawl4ai) não são instantâneos — e CHATR-119 já registrou que eles são o motivo do `startupProbe`.
 
+**Entregue.** Três objetos, cada um onde o ciclo de vida dele manda:
+
+- **`ReadinessState`** ([state.py](../../src/health/state.py)) e **`ExternalTablesProbe`** ([external_tables.py](../../src/health/external_tables.py)) moram no `AppContext`, criados na primeira chamada por `get_readiness()` e `get_external_tables_probe()` (mesmo padrão de `get_redis_backend()`, D5). `set_ready`/`is_ready`/`uptime_seconds` continuam como API pública e resolvem o contexto a cada chamada. O check de tabelas externas ganhou a closure `make_external_tables_check()` (e `check_external_tables(probe)` recebe a sonda por parâmetro, como `check_redis(backend)`), e o lifespan dispara `app_context.get_external_tables_probe().run_loop()`. `reset_state()` saiu: nos testes, o `AppContext` novo de cada teste (ou `ExternalTablesProbe()`) já começa vazio.
+- **`Tracing`** ([tracing.py](../../src/observability/tracing.py)) **não** foi para o `AppContext`, e é um desvio do texto acima: o `TracerProvider` do OTel é global ao processo e só aceita ser definido uma vez, e `create_app()` o configura no import, antes de o lifespan existir e de trocar o contexto. A instância do processo (`get_tracing()`) acompanha o provider; `setup_tracing()` e `is_tracing_enabled()` viraram wrappers finos dela, e o `ToolCallTracingMiddleware` recebe a instância no construtor em vez de ler a variável de módulo. Os testes constroem `Tracing()` (ou `Tracing(enabled=True)`) próprios.
+
+O bug do uptime foi corrigido: `uptime_seconds()` lê o `started_at` do `AppContext`, e o lifespan cria um contexto novo na entrada, então a medida parte do start efetivo do servidor, não do import. Sem lifespan (`mcp.run()` local, scripts, testes) parte da criação do contexto de processo por `get_app_context()`. Efeito colateral aceito: o contexto do lifespan nasce **não pronto** e só vira pronto no `set_ready(True)` dele (depois da sondagem inicial), em vez de herdar o `True` que o `create_app()` dá no import; como a uvicorn só abre o socket depois do startup do lifespan, nenhuma probe enxerga a diferença.
+
+`src/observability/metrics.py` segue o mesmo padrão de variáveis de módulo com `global` e ficou fora deste PR (um ajuste por PR).
+
 ### D5 — health checks por closure (CHATR-151)
 
 `HealthRegistry.register()` já aceita um callable. Registrar closures que capturam o contexto elimina `_redis_backend` e `reset_redis_backend()` sem tocar na arquitetura do registry:

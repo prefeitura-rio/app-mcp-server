@@ -15,14 +15,17 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.context import get_app_context
-from src.health import external_tables, preflight
+from src.health import preflight
 from src.health.models import CheckStatus, HealthCheckError
 from src.health.registry import HealthRegistry, health_registry
 from src.observability import metrics
 from src.utils.log import logger
+
+if TYPE_CHECKING:  # pragma: no cover - só para anotações
+    from src.health.external_tables import ExternalTablesProbe
 
 
 async def check_redis(backend: Any) -> CheckStatus:
@@ -160,15 +163,19 @@ async def check_data_files() -> CheckStatus:
     return CheckStatus.UP
 
 
-async def check_external_tables() -> CheckStatus:
+async def check_external_tables(probe: ExternalTablesProbe) -> CheckStatus:
     """Reporta o veredito da sonda de tabelas externas — sem sondar aqui.
+
+    Recebe a sonda por parâmetro (CHATR-150, como `check_redis` com o backend):
+    quem a obtém é a closure de `make_external_tables_check`, no momento da
+    chamada.
 
     A sondagem roda num laço de background (`src/health/external_tables.py`)
     porque exige query real (o `dry_run` de `check_bigquery` não detecta
     "Spreadsheet not found") e custa ~2s, acima do que a rodada de
     `/health/detail` comporta.
     """
-    results = external_tables.last_result()
+    results = probe.last_result()
     if results is None:
         return CheckStatus.SKIPPED  # sonda ainda não completou o primeiro ciclo
 
@@ -180,6 +187,23 @@ async def check_external_tables() -> CheckStatus:
         names = ", ".join(table.rsplit(".", 1)[-1] for table in sorted(failed))
         raise HealthCheckError(f"tabela(s) externa(s) indisponível(is): {names}")
     return CheckStatus.UP
+
+
+def make_external_tables_check():
+    """Cria o check de tabelas externas, que obtém a sonda do `AppContext` na chamada.
+
+    Mesmo desenho e mesma razão de `make_redis_check`: `create_app()` registra
+    os checks no import, antes de o lifespan instalar o contexto do processo, e
+    o laço que alimenta a sonda é o do contexto do lifespan. Resolver o
+    contexto na chamada garante que o check lê o veredito desse laço.
+    """
+
+    async def check_external_tables_do_contexto() -> CheckStatus:
+        return await check_external_tables(
+            get_app_context().get_external_tables_probe()
+        )
+
+    return check_external_tables_do_contexto
 
 
 async def check_bigquery_dlq() -> CheckStatus:
@@ -309,7 +333,9 @@ def register_default_checks(
         # Lê o veredito da sonda de background; não faz I/O, daí o timeout
         # curto. Não é `critical`: a queda afeta só `equipments_instructions`,
         # que degrada graciosamente.
-        registry.register("external_tables", check_external_tables, timeout_s=1.0)
+        registry.register(
+            "external_tables", make_external_tables_check(), timeout_s=1.0
+        )
         # Consulta o Redis síncrono numa thread do pool de escrita, daí o
         # timeout maior que o dos checks que só leem estado em memória.
         registry.register("bigquery_dlq", check_bigquery_dlq, timeout_s=3.0)

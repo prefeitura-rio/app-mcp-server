@@ -96,7 +96,7 @@ boot ─► run_startup_preflight()      src/health/preflight.py
            ├─ register_default_checks(mcp)    registry
            └─ lifespan ─► run_all(force=True) snapshot inicial nos logs
                           set_ready(True)
-                          run_probe_loop()   task de background (D6)
+                          ExternalTablesProbe.run_loop()   task de background (D6)
                             └─ a cada 5 min: query real nas tabelas externas
                                └─ veredito em memória ◄── check_external_tables
 ```

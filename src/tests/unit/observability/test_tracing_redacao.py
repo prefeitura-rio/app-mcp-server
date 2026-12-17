@@ -58,13 +58,12 @@ def exportado(monkeypatch):
         fastmcp_telemetry, "get_tracer", lambda: provider.get_tracer("fastmcp")
     )
     monkeypatch.setattr(tracing, "get_tracer", lambda: provider.get_tracer("test"))
-    monkeypatch.setattr(tracing, "_tracing_enabled", True)
     return memoria
 
 
 def _servidor() -> FastMCP:
     mcp = FastMCP("teste-dev-640")
-    mcp.add_middleware(tracing.ToolCallTracingMiddleware())
+    mcp.add_middleware(tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True)))
 
     @mcp.tool
     def consultar(payload_json: str) -> str:
@@ -237,8 +236,6 @@ def test_setup_embrulha_o_exportador_otlp_no_redator(monkeypatch):
         capturado["exportador"] = exportador
         return "processor"
 
-    monkeypatch.setattr(tracing, "_tracing_enabled", False)
-    monkeypatch.setattr(tracing, "_setup_attempted", False)
     monkeypatch.setattr(tracing, "TracerProvider", _ProviderFalso)
     monkeypatch.setattr(tracing, "BatchSpanProcessor", _batch)
     monkeypatch.setattr(tracing, "OTLPSpanExporter", lambda **_k: "otlp")
@@ -248,7 +245,7 @@ def test_setup_embrulha_o_exportador_otlp_no_redator(monkeypatch):
     )
     monkeypatch.setattr(tracing.env, "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "")
 
-    assert tracing.setup_tracing() is True
+    assert tracing.Tracing().setup() is True
     exportador = capturado["exportador"]
     assert isinstance(exportador, tracing.ExceptionTextRedactingSpanExporter)
     assert exportador._delegate == "otlp"

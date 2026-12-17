@@ -25,6 +25,7 @@ se comporta de forma diferente conforme as variáveis de ambiente:
 import asyncio
 import importlib
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
@@ -248,7 +249,14 @@ def _lifespan_isolado(app_module, monkeypatch):
     monkeypatch.setattr(
         app_module, "health_registry", MagicMock(run_all=_sem_dependencias)
     )
-    monkeypatch.setattr(app_module, "run_probe_loop", _laco_parado)
+    # A sonda de tabelas externas é a da instância do `AppContext` (CHATR-150):
+    # o laço é neutralizado no método, na classe carregada junto com `src.app`.
+    external_tables = importlib.import_module("src.health.external_tables")
+
+    async def _laco_da_sonda(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(external_tables.ExternalTablesProbe, "run_loop", _laco_da_sonda)
 
     bigquery = sys.modules["src.utils.bigquery"]
 
@@ -334,6 +342,98 @@ async def test_lifespan_preenche_o_holder_antes_da_primeira_sondagem(
         assert isinstance(estado["app"], contexto.AppContext)
         assert contexto.get_app_context() is estado["app"]
         assert vistos["na_sondagem"] is estado["app"]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_dispara_a_sonda_do_proprio_contexto(
+    monkeypatch, importar_app_com_ambiente
+):
+    """CHATR-150: o laço que alimenta o veredito é o da instância do contexto.
+
+    O check de `/health/detail` lê a sonda do contexto vigente; se o lifespan
+    disparasse outra instância, o veredito nunca chegaria a ele.
+    """
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    external_tables = importlib.import_module("src.health.external_tables")
+    disparadas = []
+
+    async def _registra(self):
+        disparadas.append(self)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(external_tables.ExternalTablesProbe, "run_loop", _registra)
+
+    async with lifespan(None) as estado:
+        await asyncio.sleep(0)
+        sonda = estado["app"].get_external_tables_probe()
+        assert disparadas == [sonda]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_nao_dispara_a_sonda_em_execucao_local(
+    monkeypatch, importar_app_com_ambiente
+):
+    app_module = importar_app_com_ambiente(IS_LOCAL="true", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    external_tables = importlib.import_module("src.health.external_tables")
+    disparadas = []
+
+    async def _registra(self):
+        disparadas.append(self)
+
+    monkeypatch.setattr(external_tables.ExternalTablesProbe, "run_loop", _registra)
+
+    async with lifespan(None):
+        await asyncio.sleep(0)
+
+    assert disparadas == []
+
+
+@pytest.mark.asyncio
+async def test_lifespan_marca_pronto_na_entrada_e_nao_pronto_na_saida(
+    monkeypatch, importar_app_com_ambiente
+):
+    """A prontidão é a do contexto do lifespan (CHATR-150).
+
+    `set_ready(True)` do `create_app()` cai no contexto de processo, que o
+    lifespan substitui; quem vale em serviço é o `set_ready(True)` do próprio
+    lifespan, e o `set_ready(False)` do `finally` fecha a janela.
+    """
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    estado_de_saude = sys.modules["src.health.state"]
+
+    async with lifespan(None) as estado:
+        assert estado_de_saude.is_ready() is True
+        assert estado["app"].get_readiness().is_ready() is True
+
+    assert estado_de_saude.is_ready() is False
+
+
+@pytest.mark.asyncio
+async def test_uptime_conta_a_partir_do_start_do_lifespan_e_nao_do_import(
+    monkeypatch, importar_app_com_ambiente
+):
+    """CHATR-150: `uptime_seconds()` não mede desde o import do módulo.
+
+    O app é importado (e `create_app()` roda) antes do marco `antes_do_start`;
+    o contexto do lifespan nasce depois dele, e é dele que o uptime sai. Com
+    `started_at` recuado em 90 s, o uptime acompanha — prova de que a leitura
+    é do contexto vigente.
+    """
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    estado_de_saude = sys.modules["src.health.state"]
+
+    antes_do_start = time.monotonic()
+    async with lifespan(None) as estado:
+        assert estado["app"].started_at >= antes_do_start
+        assert estado_de_saude.uptime_seconds() < 5
+
+        estado["app"].started_at -= 90
+
+        assert 90 <= estado_de_saude.uptime_seconds() < 95
 
 
 @pytest.mark.asyncio
