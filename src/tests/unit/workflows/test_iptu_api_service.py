@@ -410,7 +410,7 @@ def resposta_reconexao():
 @pytest.mark.asyncio
 async def test_iptu_api_service_request_variants(monkeypatch):
     module = prepare_service_module(monkeypatch)
-    service = module.IPTUAPIService(user_id="u1")
+    service = module.IPTUAPIService()
     sem_espera(module, monkeypatch)
 
     monkeypatch.setattr(
@@ -491,7 +491,7 @@ def test_e_erro_transitorio(monkeypatch):
 async def test_retry_reconexao_sucesso_na_segunda_tentativa(monkeypatch):
     """CHATR-121: o erro 6000 é transitório, então a tentativa seguinte deve passar."""
     module = prepare_service_module(monkeypatch, "test_iptu_retry_sucesso_module")
-    service = module.IPTUAPIService(user_id="u1")
+    service = module.IPTUAPIService()
     sem_espera(module, monkeypatch)
 
     contador = {"chamadas": 0, "error_status_codes": []}
@@ -512,7 +512,7 @@ async def test_retry_reconexao_sucesso_na_segunda_tentativa(monkeypatch):
 async def test_retry_reconexao_esgotado(monkeypatch):
     """CHATR-121: esgotadas as tentativas, o erro vira APIUnavailableError e gera alerta."""
     module = prepare_service_module(monkeypatch, "test_iptu_retry_esgotado_module")
-    service = module.IPTUAPIService(user_id="u1")
+    service = module.IPTUAPIService()
     sem_espera(module, monkeypatch)
 
     contador = {"chamadas": 0, "error_status_codes": []}
@@ -537,7 +537,7 @@ async def test_retry_reconexao_esgotado(monkeypatch):
 async def test_erro_nao_transitorio_falha_sem_retry(monkeypatch):
     """CHATR-121: um 500 sem a assinatura de reconexão deve falhar na primeira tentativa."""
     module = prepare_service_module(monkeypatch, "test_iptu_sem_retry_module")
-    service = module.IPTUAPIService(user_id="u1")
+    service = module.IPTUAPIService()
     sem_espera(module, monkeypatch)
 
     contador = {"chamadas": 0, "error_status_codes": []}
@@ -576,7 +576,7 @@ def test_sanitizar_erro_remove_query_string(monkeypatch):
 async def test_excecao_com_url_nao_expoe_token(monkeypatch):
     """A mensagem da APIUnavailableError chega ao cidadão via 'Detalhes técnicos'."""
     module = prepare_service_module(monkeypatch, "test_iptu_excecao_url_module")
-    service = module.IPTUAPIService(user_id="u1")
+    service = module.IPTUAPIService()
 
     erro = httpx.TooManyRedirects(
         "Exceeded maximum allowed redirects for url "
@@ -598,7 +598,7 @@ async def test_excecao_com_url_nao_expoe_token(monkeypatch):
 async def test_token_nao_vai_no_body_reportado(monkeypatch):
     """CHATR-121: o token fica no client para não vazar no body enviado ao interceptor."""
     module = prepare_service_module(monkeypatch, "test_iptu_token_module")
-    service = module.IPTUAPIService(user_id="u1")
+    service = module.IPTUAPIService()
 
     capturado = {}
 
@@ -622,7 +622,7 @@ async def test_token_nao_vai_no_body_reportado(monkeypatch):
 @pytest.mark.asyncio
 async def test_iptu_api_service_helpers_and_parsing(monkeypatch):
     module = prepare_service_module(monkeypatch, "test_iptu_api_service_helpers_module")
-    service = module.IPTUAPIService(user_id="u2")
+    service = module.IPTUAPIService()
 
     assert service._limpar_inscricao("12.345-6") == "123456"
     assert service.parse_brazilian_currency("1.234,56") == 1234.56
@@ -735,7 +735,7 @@ async def test_download_pdf_darm_grava_pdf_e_encurta(monkeypatch):
     si está em src/tests/unit/utils/.
     """
     module = prepare_service_module(monkeypatch, "test_iptu_darm_pdf_module")
-    service = module.IPTUAPIService(user_id="u2")
+    service = module.IPTUAPIService()
 
     pdf_base64 = "JVBERi0xLjQK"
 
@@ -790,7 +790,7 @@ async def test_download_pdf_darm_grava_pdf_e_encurta(monkeypatch):
 async def test_download_pdf_darm_devolve_none_em_pagina_de_erro(monkeypatch):
     """Página de erro HTML não vira link: nada sobe ao bucket."""
     module = prepare_service_module(monkeypatch, "test_iptu_darm_pdf_erro_module")
-    service = module.IPTUAPIService(user_id="u2")
+    service = module.IPTUAPIService()
 
     async def fake_request(endpoint, params, expect_json=True):
         return "<!DOCTYPE html><html>erro</html>"
@@ -808,7 +808,7 @@ async def test_download_pdf_darm_devolve_none_em_pagina_de_erro(monkeypatch):
 async def test_download_pdf_darm_cai_na_signed_url_quando_encurtador_falha(monkeypatch):
     """Encurtador fora do ar não pode impedir o cidadão de pagar (igual ao Pix)."""
     module = prepare_service_module(monkeypatch, "test_iptu_darm_pdf_fallback_module")
-    service = module.IPTUAPIService(user_id="u2")
+    service = module.IPTUAPIService()
 
     async def fake_request(endpoint, params, expect_json=True):
         return "JVBERi0xLjQK"
@@ -893,7 +893,7 @@ async def test_pix_page_service_monta_pagina_e_encurta(monkeypatch):
     monkeypatch.setattr(module, "upload_to_gcs", fake_upload_to_gcs)
     monkeypatch.setattr(module, "get_short_url", fake_get_short_url)
 
-    service = module.IPTUPixPageService(user_id="user-1")
+    service = module.IPTUPixPageService()
     short_url = await service.create_pix_copy_page_url(
         qr_code_pix="iVBORw0KGgo=",
         pix_code="pix-code",
@@ -932,7 +932,7 @@ async def test_pix_page_service_cai_na_signed_url_quando_encurtador_falha(monkey
     monkeypatch.setattr(module, "upload_to_gcs", fake_upload_to_gcs)
     monkeypatch.setattr(module, "get_short_url", fake_get_short_url)
 
-    service = module.IPTUPixPageService(user_id="user-1")
+    service = module.IPTUPixPageService()
 
     assert (
         await service.create_pix_copy_page_url(

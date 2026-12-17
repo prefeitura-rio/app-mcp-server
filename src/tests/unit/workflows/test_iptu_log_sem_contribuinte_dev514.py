@@ -92,7 +92,7 @@ def servico(monkeypatch):
         return None
 
     monkeypatch.setattr(api_service.asyncio, "sleep", sem_espera)
-    return api_service.IPTUAPIService(user_id="usuario-sintetico")
+    return api_service.IPTUAPIService()
 
 
 def _guia(numero=NUMERO_GUIA, codigo="01"):

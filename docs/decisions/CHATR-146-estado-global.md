@@ -137,7 +137,7 @@ class AppContext:
 
 **Fora do 148b, com o motivo.**
 
-- **Grupo 4 — próximo passo opcional.** Os construtores dos `api_service` e workflows (`divida_ativa/api_service.py`, `iptu_pagamento/api/api_service.py`, `api_service_fake.py`, `pix_page_service.py`) e o `self.user_id` que eles guardam. O `self.user_id` ainda é lido pelo `@interceptor` (`args[0].user_id`) e, quando o serviço é construído sem usuário (padrão `"unknown"`), ele vence o contexto no report. Tirá-lo exige mexer nos construtores e nos workflows que os criam, uma mudança de escopo maior que a deste corte.
+- **Grupo 4 — entregue (CHATR-502).** `DividaAtivaAPIService`, `IPTUAPIService`, `IPTUAPIServiceFake` e `IPTUPixPageService` não recebem `user_id` nem guardam `self.user_id`; os workflows (e o `IPTUAPIService`, para o `IPTUPixPageService`) os constroem sem argumento, e o report segue o contexto de request, lido no envio. O atributo era o que o `@interceptor` lê antes do contexto (`args[0].user_id`): nenhum método desses serviços é decorado hoje, mas bastaria decorar um para um serviço construído sem usuário (`"unknown"`) vencer o contexto. O contexto chega aos serviços sem tratamento extra, porque os nós são `async` e o LangGraph os roda em task criada com cópia do contexto (`asyncio.create_task(..., context=)`), sem thread nem executor. Um guard AST em `test_user_id_do_contexto_chatr498.py` e testes de ponta a ponta pelo workflow (`test_api_service_user_id_do_contexto_chatr502.py`) travam o desenho; o `_user_id` do `BaseWorkflow` e o `StateManager` ficam, por serem chave de estado.
 - **Onde o `user_id` é dado, não repasse.** `StateManager` (chave de estado), colunas do BigQuery, os `*_background`, `langgraph_workflows.py` e `multi_step_service/tool.py`; a URL do RMI em `memory.py` (`/v1/memory/{user_id}`); e a fronteira das tools em `app.py`. O caminho de escrita do BigQuery não foi tocado.
 
 ### D3 — `Settings` validado no lugar das 81 constantes de env (CHATR-149) — **superseded**
@@ -300,4 +300,4 @@ Todas as decisões estão entregues: D1 (#267, #272, #274), D2 (#270, #271, #273
 | ~~`_metrics_enabled`, `_setup_attempted`, instrumentos e `reset_for_tests()`~~ | [metrics.py](../../src/observability/metrics.py) | Entregue no [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501) (D4) |
 | ~~`ERROR_SOURCE`, `API_STATUS_*`, `VERSION_PLACEHOLDER`~~ | IPTU, `tool_versioning.py` | Entregue no [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500) (D7) |
 | `_redacao_instalada`, `_google_adc_verdict` | `log.py`, `preflight.py` | Aceitos, ver "O que fica como está" |
-| Grupo 4 do 148b (`self.user_id` dos `api_service`) | workflows | Opcional, ver D2 |
+| ~~Grupo 4 do 148b (`self.user_id` dos `api_service`)~~ | workflows | Entregue no [CHATR-502](https://iplanrio-pcrj.atlassian.net/browse/CHATR-502) (D2) |

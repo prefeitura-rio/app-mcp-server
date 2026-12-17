@@ -27,9 +27,6 @@ ERROR_SOURCE = MappingProxyType(
 
 
 class IPTUPixPageService:
-    def __init__(self, user_id: str = "unknown"):
-        self.user_id = user_id
-
     async def upload_pix_copy_page_to_gcs(
         self, qr_code_pix: str, pix_code: Optional[str]
     ) -> str:

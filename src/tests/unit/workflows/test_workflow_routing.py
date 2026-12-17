@@ -228,7 +228,8 @@ def iptu_workflow_module(monkeypatch, service_models):
         sys.modules,
         "src.tools.multi_step_service.workflows.iptu_pagamento.api.api_service",
         types.SimpleNamespace(
-            IPTUAPIService=lambda user_id: types.SimpleNamespace(user_id=user_id)
+            # Sem parâmetros: o workflow não repassa o usuário ao serviço (CHATR-502)
+            IPTUAPIService=lambda: types.SimpleNamespace(real=True)
         ),
     )
     monkeypatch.setitem(
@@ -599,7 +600,10 @@ def test_iptu_constructor_api_service_and_routes(
     workflow = iptu_workflow_module.IPTUWorkflow(use_fake_api=False)
     workflow._user_id = "user-1"
     service = workflow.api_service
-    assert service.user_id == "user-1"
+    # O serviço é construído sem o usuário e reaproveitado nos nós seguintes
+    assert service.real is True
+    assert not hasattr(service, "user_id")
+    assert workflow.api_service is service
 
     monkeypatch.setattr(
         iptu_workflow_module.os, "getenv", lambda *_args, **_kwargs: "true"

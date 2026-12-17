@@ -43,9 +43,6 @@ class DividaAtivaAPIService:
         }
     )
 
-    def __init__(self, user_id: str = "unknown"):
-        self.user_id = user_id
-
     def _limpar_valor(self, valor: str) -> str:
         """Remove caracteres não numéricos do valor informado pelo usuário."""
         return "".join(filter(str.isdigit, valor or ""))

@@ -216,7 +216,7 @@ async def test_falha_da_fachada_do_iptu_nao_envia_contribuinte(
     transport, falha, status_reportado, endpoint, chamada, params_esperados
 ):
     transport.resposta_api = falha
-    service = api_service.IPTUAPIService(user_id="usuario-sintetico")
+    service = api_service.IPTUAPIService()
 
     with pytest.raises(APIUnavailableError):
         await chamada(service)
@@ -238,7 +238,7 @@ async def test_falha_da_fachada_do_iptu_nao_envia_contribuinte(
 async def test_retry_so_reporta_a_ultima_tentativa(transport):
     """As tentativas intermediárias não alertam; a última vai sem contribuinte."""
     transport.resposta_api = httpx.Response(503, text="Service Unavailable")
-    service = api_service.IPTUAPIService(user_id="usuario-sintetico")
+    service = api_service.IPTUAPIService()
 
     with pytest.raises(APIUnavailableError):
         await service.consultar_guias(INSCRICAO, EXERCICIO)
@@ -259,7 +259,7 @@ async def test_falha_da_divida_ativa_nao_envia_inscricao(
     transport, falha, status_reportado
 ):
     transport.resposta_api = falha
-    service = api_service.IPTUAPIService(user_id="usuario-sintetico")
+    service = api_service.IPTUAPIService()
 
     with pytest.raises(APIUnavailableError):
         await service.get_divida_ativa_info(INSCRICAO_DIGITADA)
@@ -293,7 +293,7 @@ async def test_falha_na_autenticacao_da_divida_ativa_segue_sem_chave(transport):
         raise erro
 
     transport.handle_async_request = handle
-    service = api_service.IPTUAPIService(user_id="usuario-sintetico")
+    service = api_service.IPTUAPIService()
 
     with pytest.raises(APIUnavailableError):
         await service.get_divida_ativa_info(INSCRICAO)
@@ -316,7 +316,7 @@ async def test_falha_do_imovel_nao_envia_inscricao_no_endpoint(
     transport, falha, status_reportado
 ):
     transport.resposta_api = falha
-    service = api_service.IPTUAPIService(user_id="usuario-sintetico")
+    service = api_service.IPTUAPIService()
 
     with pytest.raises(APIUnavailableError):
         await service.get_imovel_info(INSCRICAO_DIGITADA)
