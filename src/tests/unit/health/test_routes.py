@@ -13,6 +13,7 @@ Duas garantias centrais verificadas aqui:
 
 import json
 import sys
+import time
 import types
 from unittest.mock import AsyncMock
 
@@ -183,6 +184,16 @@ async def test_detail_traz_metadados_de_operacao(registry):
     assert "version" in body
     assert isinstance(body["uptime_s"], int)
     assert isinstance(body["ready"], bool)
+
+
+@pytest.mark.asyncio
+async def test_detail_uptime_parte_do_start_do_contexto(registry, app_context):
+    """CHATR-150: o uptime sai do `started_at` do contexto, não do import."""
+    app_context.started_at = time.monotonic() - 3600
+
+    body = _body(await routes.detail(None))
+
+    assert 3600 <= body["uptime_s"] < 3605
 
 
 @pytest.mark.asyncio

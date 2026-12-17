@@ -18,6 +18,14 @@ Por isso a query roda num laço de background, e o check exposto em
 `/health/detail` apenas lê o veredito já calculado — sem I/O, sem risco de
 pendurar a resposta e sem permitir que chamadas ao endpoint (que exige token
 desde o CHATR-311) martelem o BigQuery.
+
+O veredito mora numa instância de `ExternalTablesProbe`, uma por `AppContext`
+(`AppContext.get_external_tables_probe()`), e não em variáveis do módulo
+(CHATR-150, decisão D4 de `docs/decisions/CHATR-146-estado-global.md`): o
+lifespan dispara `run_loop()` da instância do seu contexto e o check de
+`/health/detail` lê o veredito da instância do contexto vigente. Nos testes,
+`ExternalTablesProbe()` nasce vazia — não há nada para zerar entre um teste e
+outro.
 """
 
 from __future__ import annotations
@@ -67,31 +75,6 @@ def _probe_interval_s() -> float:
     return interval
 
 
-# Veredito da última sondagem: tabela → None se OK, ou o nome da classe da
-# exceção se falhou. `None` no lugar do dict inteiro significa "ainda não
-# sondado" (reportado como SKIPPED, não como falha).
-_last_result: Optional[Dict[str, Optional[str]]] = None
-_last_probe_at: Optional[float] = None
-
-
-def reset_state() -> None:
-    """Descarta o veredito guardado (usado nos testes)."""
-    global _last_result, _last_probe_at
-    _last_result = None
-    _last_probe_at = None
-
-
-def last_result() -> Optional[Dict[str, Optional[str]]]:
-    """Veredito da última sondagem, ou `None` se nenhuma rodou ainda."""
-    return _last_result
-
-
-def seconds_since_last_probe() -> Optional[float]:
-    if _last_probe_at is None:
-        return None
-    return time.monotonic() - _last_probe_at
-
-
 def _probe_table(table: str) -> None:
     """Executa a query real contra uma tabela externa. Levanta em caso de falha.
 
@@ -111,35 +94,6 @@ def _probe_table(table: str) -> None:
     list(query_job.result())
 
 
-async def probe_external_tables() -> Dict[str, Optional[str]]:
-    """Sonda todas as tabelas externas e atualiza o veredito guardado."""
-    global _last_result, _last_probe_at
-
-    loop = asyncio.get_running_loop()
-    results: Dict[str, Optional[str]] = {}
-    for table in EXTERNAL_TABLES:
-        started = time.monotonic()
-        try:
-            # O cliente do BigQuery é síncrono; vai para o executor para não
-            # bloquear o event loop (mesmo padrão de `checks.check_bigquery`).
-            await loop.run_in_executor(None, _probe_table, table)
-        except Exception as exc:  # noqa: BLE001 - o probe nunca derruba o laço
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            # A exceção completa (que carrega o ID da planilha) fica no log;
-            # só o nome da classe entra no veredito, que chega aos clientes
-            # do `/health/detail` (rota que exige token).
-            logger.error(
-                f"Tabela externa '{table}' indisponível após {elapsed_ms}ms: {exc!r}"
-            )
-            results[table] = type(exc).__name__
-        else:
-            results[table] = None
-
-    _last_result = results
-    _last_probe_at = time.monotonic()
-    return results
-
-
 def _failed_tables(results: Dict[str, Optional[str]]) -> list[str]:
     return [table for table, error in results.items() if error is not None]
 
@@ -151,7 +105,7 @@ async def _alert_transition(
 
     Sem isto, uma planilha fora do ar geraria um report a cada ciclo pelo
     tempo que durasse a falha. O log de ERROR por ciclo permanece (é em
-    `probe_external_tables`); o que é limitado à transição é o alerta.
+    `ExternalTablesProbe.probe`); o que é limitado à transição é o alerta.
     """
     from src.utils.error_interceptor import send_general_error
 
@@ -170,31 +124,83 @@ async def _alert_transition(
         logger.info(f"Tabela externa '{table}' voltou a responder.")
 
 
-async def run_probe_loop() -> None:
-    """Sonda no startup e depois a cada `EXTERNAL_TABLES_PROBE_INTERVAL_S`.
+class ExternalTablesProbe:
+    """Sonda as tabelas externas e guarda o veredito da última rodada.
 
-    Só é cancelado pelo lifespan (`asyncio.CancelledError` sai limpo); nenhuma
-    outra exceção encerra o laço, para que uma falha isolada não deixe o
-    veredito congelado para sempre.
+    Uma instância por `AppContext` (`AppContext.get_external_tables_probe()`):
+    quem sonda (`run_loop`, disparado pelo lifespan) e quem lê (o check de
+    `/health/detail`, via `last_result`) chegam à mesma instância pelo
+    contexto. A instância não faz I/O ao ser criada.
     """
-    interval = _probe_interval_s()
-    logger.info(
-        f"Sonda de tabelas externas iniciada (intervalo de {interval}s): "
-        f"{', '.join(EXTERNAL_TABLES)}"
-    )
 
-    while True:
-        previous = _last_result
-        try:
-            current = await probe_external_tables()
-            await _alert_transition(previous, current)
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 - o laço nunca morre por um ciclo ruim
-            logger.exception("Ciclo da sonda de tabelas externas falhou")
+    def __init__(self) -> None:
+        # Veredito da última sondagem: tabela → None se OK, ou o nome da classe
+        # da exceção se falhou. `None` no lugar do dict inteiro significa
+        # "ainda não sondado" (reportado como SKIPPED, não como falha).
+        self._last_result: Optional[Dict[str, Optional[str]]] = None
+        self._last_probe_at: Optional[float] = None
 
-        try:
-            await asyncio.sleep(interval)
-        except asyncio.CancelledError:
-            logger.info("Sonda de tabelas externas encerrada.")
-            raise
+    def last_result(self) -> Optional[Dict[str, Optional[str]]]:
+        """Veredito da última sondagem, ou `None` se nenhuma rodou ainda."""
+        return self._last_result
+
+    def seconds_since_last_probe(self) -> Optional[float]:
+        if self._last_probe_at is None:
+            return None
+        return time.monotonic() - self._last_probe_at
+
+    async def probe(self) -> Dict[str, Optional[str]]:
+        """Sonda todas as tabelas externas e atualiza o veredito guardado."""
+        loop = asyncio.get_running_loop()
+        results: Dict[str, Optional[str]] = {}
+        for table in EXTERNAL_TABLES:
+            started = time.monotonic()
+            try:
+                # O cliente do BigQuery é síncrono; vai para o executor para não
+                # bloquear o event loop (mesmo padrão de `checks.check_bigquery`).
+                await loop.run_in_executor(None, _probe_table, table)
+            except Exception as exc:  # noqa: BLE001 - o probe nunca derruba o laço
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                # A exceção completa (que carrega o ID da planilha) fica no log;
+                # só o nome da classe entra no veredito, que chega aos clientes
+                # do `/health/detail` (rota que exige token).
+                logger.error(
+                    f"Tabela externa '{table}' indisponível após {elapsed_ms}ms: "
+                    f"{exc!r}"
+                )
+                results[table] = type(exc).__name__
+            else:
+                results[table] = None
+
+        self._last_result = results
+        self._last_probe_at = time.monotonic()
+        return results
+
+    async def run_loop(self) -> None:
+        """Sonda no startup e depois a cada `EXTERNAL_TABLES_PROBE_INTERVAL_S`.
+
+        Só é cancelado pelo lifespan (`asyncio.CancelledError` sai limpo);
+        nenhuma outra exceção encerra o laço, para que uma falha isolada não
+        deixe o veredito congelado para sempre.
+        """
+        interval = _probe_interval_s()
+        logger.info(
+            f"Sonda de tabelas externas iniciada (intervalo de {interval}s): "
+            f"{', '.join(EXTERNAL_TABLES)}"
+        )
+
+        while True:
+            previous = self._last_result
+            try:
+                current = await self.probe()
+                await _alert_transition(previous, current)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - o laço nunca morre por um ciclo ruim
+                logger.exception("Ciclo da sonda de tabelas externas falhou")
+
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                logger.info("Sonda de tabelas externas encerrada.")
+                raise

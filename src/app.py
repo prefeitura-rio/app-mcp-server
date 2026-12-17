@@ -21,10 +21,13 @@ from src.config.settings import Settings
 from src.middleware.http_guard import require_authenticated
 from src.middleware.hybrid_verifier import HybridTokenVerifier
 from src.observability.metrics import setup_metrics
-from src.observability.tracing import ToolCallTracingMiddleware, setup_tracing
+from src.observability.tracing import (
+    ToolCallTracingMiddleware,
+    get_tracing,
+    setup_tracing,
+)
 from src.context import AppContext, set_app_context
 from src.health.checks import register_default_checks
-from src.health.external_tables import run_probe_loop
 from src.health.registry import health_registry
 from src.health.routes import register_health_routes
 from src.health.state import set_ready
@@ -146,7 +149,7 @@ def create_app() -> FastMCP:
     metrics_enabled = setup_metrics()
     mcp_middleware = []
     if (tracing_enabled or metrics_enabled) and not IS_LOCAL:
-        mcp_middleware.append(ToolCallTracingMiddleware())
+        mcp_middleware.append(ToolCallTracingMiddleware(get_tracing()))
 
     @asynccontextmanager
     async def health_lifespan(server):
@@ -193,12 +196,15 @@ def create_app() -> FastMCP:
         # `health_registry` de propósito: exige query real (o `dry_run` do
         # `check_bigquery` não detecta "Spreadsheet not found") e custa
         # segundos, acima do teto da rodada de `/health/detail`. O check
-        # homônimo lê o veredito que este laço produz. A referência é mantida
+        # homônimo lê o veredito que este laço produz, da mesma instância:
+        # ambos a pedem ao `AppContext`. A referência é mantida
         # em variável local viva pelo escopo do lifespan — sem ela, o GC pode
         # coletar a task, já que a event loop guarda apenas referência fraca.
         probe_task = None
         if not IS_LOCAL:
-            probe_task = asyncio.create_task(run_probe_loop())
+            probe_task = asyncio.create_task(
+                app_context.get_external_tables_probe().run_loop()
+            )
 
         # Worker que devolve ao BigQuery as escritas que caíram na DLQ
         # (CHATR-126). Sem ele a DLQ só acumula: o payload deixa de se perder,

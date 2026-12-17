@@ -3,6 +3,10 @@
 O ponto central coberto aqui é o contrato que separa este módulo de
 `checks.py`: a sondagem faz I/O num laço de background e o check só lê o
 veredito já calculado.
+
+O veredito mora numa instância de `ExternalTablesProbe` (CHATR-150): cada teste
+cria a sua, vazia, então não há estado de módulo para zerar entre um teste e
+outro.
 """
 
 import asyncio
@@ -26,11 +30,10 @@ ERRO_REAL_DO_BIGQUERY = (
 )
 
 
-@pytest.fixture(autouse=True)
-def _reset_state():
-    external_tables.reset_state()
-    yield
-    external_tables.reset_state()
+@pytest.fixture
+def sonda():
+    """Sonda nova e vazia, como a de um `AppContext` recém-criado."""
+    return external_tables.ExternalTablesProbe()
 
 
 @pytest.fixture
@@ -59,26 +62,44 @@ def _fake_bigquery(monkeypatch, erro=None):
 
 
 # --------------------------------------------------------------------------
-# probe_external_tables
+# ExternalTablesProbe.probe
 # --------------------------------------------------------------------------
 
 
+def test_sonda_nova_nao_tem_veredito(sonda):
+    assert sonda.last_result() is None
+    assert sonda.seconds_since_last_probe() is None
+
+
 @pytest.mark.asyncio
-async def test_probe_bem_sucedido_registra_veredito_limpo(monkeypatch):
+async def test_probe_bem_sucedido_registra_veredito_limpo(sonda, monkeypatch):
     _fake_bigquery(monkeypatch)
 
-    resultado = await external_tables.probe_external_tables()
+    resultado = await sonda.probe()
 
     assert resultado == {TABELA: None}
-    assert external_tables.last_result() == {TABELA: None}
-    assert external_tables.seconds_since_last_probe() is not None
+    assert sonda.last_result() == {TABELA: None}
+    assert sonda.seconds_since_last_probe() is not None
 
 
 @pytest.mark.asyncio
-async def test_probe_com_falha_guarda_apenas_o_nome_da_classe(monkeypatch):
+async def test_veredito_e_da_instancia_e_nao_do_modulo(monkeypatch):
+    """Duas sondas não compartilham veredito (o que `reset_state()` remendava)."""
+    _fake_bigquery(monkeypatch)
+    sondada = external_tables.ExternalTablesProbe()
+    intacta = external_tables.ExternalTablesProbe()
+
+    await sondada.probe()
+
+    assert sondada.last_result() == {TABELA: None}
+    assert intacta.last_result() is None
+
+
+@pytest.mark.asyncio
+async def test_probe_com_falha_guarda_apenas_o_nome_da_classe(sonda, monkeypatch):
     _fake_bigquery(monkeypatch, erro=RuntimeError(ERRO_REAL_DO_BIGQUERY))
 
-    resultado = await external_tables.probe_external_tables()
+    resultado = await sonda.probe()
 
     assert resultado == {TABELA: "RuntimeError"}
     # O ID da planilha fica no log, nunca no veredito.
@@ -86,7 +107,7 @@ async def test_probe_com_falha_guarda_apenas_o_nome_da_classe(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_probe_usa_o_executor_e_nao_bloqueia_o_loop(monkeypatch):
+async def test_probe_usa_o_executor_e_nao_bloqueia_o_loop(sonda, monkeypatch):
     """O cliente do BigQuery é síncrono; o probe precisa sair do event loop."""
     chamadas = []
     loop = asyncio.get_running_loop()
@@ -99,7 +120,7 @@ async def test_probe_usa_o_executor_e_nao_bloqueia_o_loop(monkeypatch):
     monkeypatch.setattr(loop, "run_in_executor", espiao)
     _fake_bigquery(monkeypatch)
 
-    await external_tables.probe_external_tables()
+    await sonda.probe()
 
     assert len(chamadas) == len(external_tables.EXTERNAL_TABLES)
 
@@ -110,26 +131,26 @@ async def test_probe_usa_o_executor_e_nao_bloqueia_o_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_check_antes_do_primeiro_probe_e_skipped():
+async def test_check_antes_do_primeiro_probe_e_skipped(sonda):
     # Ausência de sondagem não é falha: o pod acabou de subir.
-    assert await checks.check_external_tables() is CheckStatus.SKIPPED
+    assert await checks.check_external_tables(sonda) is CheckStatus.SKIPPED
 
 
 @pytest.mark.asyncio
-async def test_check_com_veredito_limpo_vira_up(monkeypatch):
+async def test_check_com_veredito_limpo_vira_up(sonda, monkeypatch):
     _fake_bigquery(monkeypatch)
-    await external_tables.probe_external_tables()
+    await sonda.probe()
 
-    assert await checks.check_external_tables() is CheckStatus.UP
+    assert await checks.check_external_tables(sonda) is CheckStatus.UP
 
 
 @pytest.mark.asyncio
-async def test_check_com_falha_expoe_so_o_nome_curto_da_tabela(monkeypatch):
+async def test_check_com_falha_expoe_so_o_nome_curto_da_tabela(sonda, monkeypatch):
     _fake_bigquery(monkeypatch, erro=RuntimeError(ERRO_REAL_DO_BIGQUERY))
-    await external_tables.probe_external_tables()
+    await sonda.probe()
 
     with pytest.raises(HealthCheckError) as exc_info:
-        await checks.check_external_tables()
+        await checks.check_external_tables(sonda)
 
     mensagem = str(exc_info.value)
     assert "equipamentos_instrucoes" in mensagem
@@ -139,17 +160,74 @@ async def test_check_com_falha_expoe_so_o_nome_curto_da_tabela(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_check_nao_faz_io(monkeypatch):
+async def test_check_nao_faz_io(sonda, monkeypatch):
     """O check lê memória; se sondasse, quebraria o teto de tempo da rodada."""
 
     def nao_deve_ser_chamado(table):
         raise AssertionError("o check não pode sondar o BigQuery")
 
     _fake_bigquery(monkeypatch)
-    await external_tables.probe_external_tables()
+    await sonda.probe()
     monkeypatch.setattr(external_tables, "_probe_table", nao_deve_ser_chamado)
 
-    assert await checks.check_external_tables() is CheckStatus.UP
+    assert await checks.check_external_tables(sonda) is CheckStatus.UP
+
+
+# --------------------------------------------------------------------------
+# Closure do check e instância do AppContext (CHATR-150)
+# --------------------------------------------------------------------------
+
+
+def test_contexto_devolve_sempre_a_mesma_sonda(app_context):
+    sonda = app_context.get_external_tables_probe()
+
+    assert isinstance(sonda, external_tables.ExternalTablesProbe)
+    assert app_context.get_external_tables_probe() is sonda
+
+
+@pytest.mark.asyncio
+async def test_contexto_novo_comeca_com_sonda_vazia(app_context, monkeypatch):
+    """Substitui o `reset_state()`: um contexto novo não herda o veredito."""
+    from src.context import AppContext
+
+    _fake_bigquery(monkeypatch)
+    await app_context.get_external_tables_probe().probe()
+    assert app_context.get_external_tables_probe().last_result() == {TABELA: None}
+
+    assert AppContext().get_external_tables_probe().last_result() is None
+
+
+@pytest.mark.asyncio
+async def test_closure_le_o_veredito_da_sonda_do_contexto(app_context, monkeypatch):
+    _fake_bigquery(monkeypatch)
+    check = checks.make_external_tables_check()
+    assert await check() is CheckStatus.SKIPPED
+
+    await app_context.get_external_tables_probe().probe()
+
+    assert await check() is CheckStatus.UP
+
+
+@pytest.mark.asyncio
+async def test_closure_resolve_o_contexto_na_chamada_e_nao_no_registro(monkeypatch):
+    """`create_app()` registra o check no import, antes do lifespan.
+
+    O lifespan então instala o `AppContext` do processo; a closure criada antes
+    disso tem de enxergar a sonda do contexto novo, que é a que o laço alimenta.
+    """
+    from src.context import AppContext, set_app_context
+
+    _fake_bigquery(monkeypatch, erro=RuntimeError(ERRO_REAL_DO_BIGQUERY))
+    check = checks.make_external_tables_check()
+
+    contexto_do_lifespan = AppContext()
+    anterior = set_app_context(contexto_do_lifespan)
+    try:
+        await contexto_do_lifespan.get_external_tables_probe().probe()
+        with pytest.raises(HealthCheckError):
+            await check()
+    finally:
+        set_app_context(anterior)
 
 
 # --------------------------------------------------------------------------
@@ -197,7 +275,7 @@ async def test_recuperacao_nao_dispara_alerta(sem_alerta):
 
 
 @pytest.mark.asyncio
-async def test_laco_sobrevive_a_um_ciclo_com_excecao(monkeypatch, sem_alerta):
+async def test_laco_sobrevive_a_um_ciclo_com_excecao(sonda, monkeypatch, sem_alerta):
     """Um ciclo ruim não pode congelar o veredito para sempre."""
     ciclos = []
 
@@ -207,10 +285,10 @@ async def test_laco_sobrevive_a_um_ciclo_com_excecao(monkeypatch, sem_alerta):
             raise RuntimeError("falha inesperada dentro do probe")
         return {TABELA: None}
 
-    monkeypatch.setattr(external_tables, "probe_external_tables", probe_instavel)
+    monkeypatch.setattr(sonda, "probe", probe_instavel)
     monkeypatch.setattr(external_tables, "_probe_interval_s", lambda: 0)
 
-    task = asyncio.create_task(external_tables.run_probe_loop())
+    task = asyncio.create_task(sonda.run_loop())
     while len(ciclos) < 3:
         await asyncio.sleep(0)
     task.cancel()
@@ -221,19 +299,37 @@ async def test_laco_sobrevive_a_um_ciclo_com_excecao(monkeypatch, sem_alerta):
 
 
 @pytest.mark.asyncio
-async def test_laco_pode_ser_cancelado(monkeypatch):
-    monkeypatch.setattr(
-        external_tables, "probe_external_tables", AsyncMock(return_value={TABELA: None})
-    )
+async def test_laco_pode_ser_cancelado(sonda, monkeypatch):
+    monkeypatch.setattr(sonda, "probe", AsyncMock(return_value={TABELA: None}))
     monkeypatch.setattr(external_tables, "_alert_transition", AsyncMock())
     monkeypatch.setattr(external_tables, "_probe_interval_s", lambda: 3600)
 
-    task = asyncio.create_task(external_tables.run_probe_loop())
+    task = asyncio.create_task(sonda.run_loop())
     await asyncio.sleep(0)
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+async def test_laco_alimenta_o_veredito_que_o_check_le(sonda, monkeypatch, sem_alerta):
+    """O laço e o check falam da mesma instância: o ciclo do laço vira veredito."""
+    _fake_bigquery(monkeypatch, erro=RuntimeError(ERRO_REAL_DO_BIGQUERY))
+    monkeypatch.setattr(external_tables, "_probe_interval_s", lambda: 3600)
+
+    task = asyncio.create_task(sonda.run_loop())
+    while sonda.last_result() is None:
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert sonda.last_result() == {TABELA: "RuntimeError"}
+    with pytest.raises(HealthCheckError):
+        await checks.check_external_tables(sonda)
+    # A primeira sondagem já falha: é a virada que dispara o alerta.
+    assert len(sem_alerta) == 1
 
 
 # --------------------------------------------------------------------------

@@ -42,12 +42,6 @@ _TRACER_NAME = "app-mcp-server"
 
 _T = TypeVar("_T")
 
-# Flag de módulo para tornar `setup_tracing()` idempotente e indicar,
-# para o resto da aplicação (ex.: `main.py`), se o tracing está ativo.
-_tracing_enabled = False
-_setup_attempted = False
-
-
 # Atributos do evento `exception` (convenção semântica do OTel) que podem ir ao
 # backend: o tipo e se a exceção escapou do span. `exception.message` e
 # `exception.stacktrace` ficam de fora — a última linha do stacktrace repete a
@@ -117,11 +111,6 @@ def _redact_exception_text(span: ReadableSpan) -> ReadableSpan:
     )
 
 
-def is_tracing_enabled() -> bool:
-    """Retorna True se o tracing OTel foi configurado com sucesso."""
-    return _tracing_enabled
-
-
 def _build_resource_attributes(service_name: str) -> dict[str, str]:
     """Monta os atributos de Resource comuns a todos os spans do processo.
 
@@ -148,86 +137,130 @@ def _build_resource_attributes(service_name: str) -> dict[str, str]:
     return attributes
 
 
-def setup_tracing() -> bool:
-    """Configura o `TracerProvider` global com exportação OTLP/HTTP para o SigNoz.
+class Tracing:
+    """Estado e configuração do tracing OTel do processo.
 
-    Idempotente: chamadas subsequentes são no-op e retornam o resultado da
-    primeira tentativa. Nunca levanta exceção — qualquer falha é logada e
-    resulta em tracing desabilitado, preservando o funcionamento normal da
-    aplicação (comportamento idêntico ao estado anterior sem tracing).
+    Guarda se o tracing está habilitado (`enabled`) e se a configuração já foi
+    tentada (o que torna `setup()` idempotente). O `ToolCallTracingMiddleware`
+    recebe a instância no construtor, em vez de ler uma variável de módulo.
 
-    Returns:
-        bool: True se o tracing foi habilitado com sucesso, False caso
-            contrário (endpoint não configurado ou falha na configuração).
+    A instância do processo (`get_tracing()`) NÃO mora no `AppContext`: o
+    `TracerProvider` do OTel é global ao processo e só aceita ser definido uma
+    vez, e `create_app()` o configura no import — antes de o lifespan existir
+    e de trocar o contexto. O estado acompanha o provider, não o lifespan.
+
+    `Tracing(enabled=True)` cria uma instância já configurada, sem tocar no
+    SDK: é o que um teste usa para ligar o middleware sem montar provider.
     """
-    global _tracing_enabled, _setup_attempted
 
-    if _setup_attempted:
-        return _tracing_enabled
-    _setup_attempted = True
+    def __init__(self, *, enabled: bool = False) -> None:
+        self._enabled = enabled
+        self._setup_attempted = enabled
 
-    endpoint = env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-    if not endpoint:
-        logger.info(
-            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT não configurado. "
-            "Tracing OpenTelemetry permanecerá DESABILITADO."
-        )
-        return False
+    @property
+    def enabled(self) -> bool:
+        """True se o tracing OTel foi configurado com sucesso."""
+        return self._enabled
 
-    try:
-        headers_raw = env.OTEL_EXPORTER_OTLP_TRACES_HEADERS
-        headers = (
-            dict(
-                header.split("=", 1)
-                for header in headers_raw.split(",")
-                if "=" in header
+    def setup(self) -> bool:
+        """Configura o `TracerProvider` global com exportação OTLP/HTTP para o SigNoz.
+
+        Idempotente: chamadas subsequentes são no-op e retornam o resultado da
+        primeira tentativa. Nunca levanta exceção — qualquer falha é logada e
+        resulta em tracing desabilitado, preservando o funcionamento normal da
+        aplicação (comportamento idêntico ao estado anterior sem tracing).
+
+        Returns:
+            bool: True se o tracing foi habilitado com sucesso, False caso
+                contrário (endpoint não configurado ou falha na configuração).
+        """
+        if self._setup_attempted:
+            return self._enabled
+        self._setup_attempted = True
+
+        endpoint = env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+        if not endpoint:
+            logger.info(
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT não configurado. "
+                "Tracing OpenTelemetry permanecerá DESABILITADO."
             )
-            if headers_raw
-            else None
-        )
+            return False
 
-        service_name = env.OTEL_SERVICE_NAME or "app-mcp-server"
-        resource_attributes = _build_resource_attributes(service_name)
-        provider = TracerProvider(resource=Resource.create(resource_attributes))
+        try:
+            headers_raw = env.OTEL_EXPORTER_OTLP_TRACES_HEADERS
+            headers = (
+                dict(
+                    header.split("=", 1)
+                    for header in headers_raw.split(",")
+                    if "=" in header
+                )
+                if headers_raw
+                else None
+            )
 
-        # O endpoint configurado é a URL base do coletor (ex.:
-        # "http://signoz-otel-collector.signoz.svc.cluster.local:4318");
-        # o path "/v1/traces" é adicionado explicitamente aqui em vez de
-        # depender do comportamento de auto-sufixação do SDK.
-        traces_endpoint = endpoint.rstrip("/") + "/v1/traces"
-        otlp_exporter = OTLPSpanExporter(endpoint=traces_endpoint, headers=headers)
+            service_name = env.OTEL_SERVICE_NAME or "app-mcp-server"
+            resource_attributes = _build_resource_attributes(service_name)
+            provider = TracerProvider(resource=Resource.create(resource_attributes))
 
-        # Nenhum span sai do processo com texto de exceção: ver
-        # `ExceptionTextRedactingSpanExporter`.
-        batch_processor = BatchSpanProcessor(
-            ExceptionTextRedactingSpanExporter(otlp_exporter),
-            max_queue_size=8192,
-            schedule_delay_millis=1000,
-            export_timeout_millis=10000,
-            max_export_batch_size=256,
-        )
-        provider.add_span_processor(batch_processor)
-        trace.set_tracer_provider(provider)
+            # O endpoint configurado é a URL base do coletor (ex.:
+            # "http://signoz-otel-collector.signoz.svc.cluster.local:4318");
+            # o path "/v1/traces" é adicionado explicitamente aqui em vez de
+            # depender do comportamento de auto-sufixação do SDK.
+            traces_endpoint = endpoint.rstrip("/") + "/v1/traces"
+            otlp_exporter = OTLPSpanExporter(endpoint=traces_endpoint, headers=headers)
 
-        _tracing_enabled = True
-        # `deployment.environment` entra no log de propósito: é ele que separa
-        # staging de prod nos alertas, e um valor errado (o default de
-        # `env.ENVIRONMENT`, por exemplo) só é detectável olhando o pod.
-        logger.info(
-            f"Tracing OpenTelemetry habilitado. service.name={service_name!r} "
-            f"deployment.environment="
-            f"{resource_attributes.get('deployment.environment')!r} "
-            f"endpoint={traces_endpoint!r}"
-        )
-        return True
-    except Exception as e:
-        logger.warning(
-            f"Falha ao configurar tracing OpenTelemetry: {e}. "
-            "Tracing permanecerá DESABILITADO, mas a aplicação continuará "
-            "funcionando normalmente."
-        )
-        _tracing_enabled = False
-        return False
+            # Nenhum span sai do processo com texto de exceção: ver
+            # `ExceptionTextRedactingSpanExporter`.
+            batch_processor = BatchSpanProcessor(
+                ExceptionTextRedactingSpanExporter(otlp_exporter),
+                max_queue_size=8192,
+                schedule_delay_millis=1000,
+                export_timeout_millis=10000,
+                max_export_batch_size=256,
+            )
+            provider.add_span_processor(batch_processor)
+            trace.set_tracer_provider(provider)
+
+            self._enabled = True
+            # `deployment.environment` entra no log de propósito: é ele que separa
+            # staging de prod nos alertas, e um valor errado (o default de
+            # `env.ENVIRONMENT`, por exemplo) só é detectável olhando o pod.
+            logger.info(
+                f"Tracing OpenTelemetry habilitado. service.name={service_name!r} "
+                f"deployment.environment="
+                f"{resource_attributes.get('deployment.environment')!r} "
+                f"endpoint={traces_endpoint!r}"
+            )
+            return True
+        except Exception as e:
+            logger.warning(
+                f"Falha ao configurar tracing OpenTelemetry: {e}. "
+                "Tracing permanecerá DESABILITADO, mas a aplicação continuará "
+                "funcionando normalmente."
+            )
+            self._enabled = False
+            return False
+
+
+# Instância do processo: o `TracerProvider` do OTel também é um só por processo.
+# Atribuída uma única vez, aqui; quem precisa do estado a obtém por
+# `get_tracing()`, e os testes constroem `Tracing()` próprios.
+_tracing = Tracing()
+
+
+def get_tracing() -> Tracing:
+    """Devolve a instância de `Tracing` do processo."""
+    return _tracing
+
+
+def setup_tracing() -> bool:
+    """Configura o tracing do processo (`Tracing.setup()`); idempotente."""
+    return get_tracing().setup()
+
+
+def is_tracing_enabled() -> bool:
+    """Retorna True se o tracing OTel foi configurado com sucesso."""
+    return get_tracing().enabled
 
 
 def get_tracer() -> trace.Tracer:
@@ -331,14 +364,22 @@ class ToolCallTracingMiddleware(Middleware):
 
     Se nem tracing nem métricas estiverem habilitados, este middleware é um
     passthrough sem overhead relevante.
+
+    Recebe a instância de `Tracing` no construtor: o que decide abrir ou não o
+    span é o `enabled` dela, lido a cada chamada.
     """
+
+    def __init__(self, tracing: Tracing) -> None:
+        super().__init__()
+        self._tracing = tracing
 
     async def on_call_tool(
         self,
         context: MiddlewareContext[CallToolRequestParams],
         call_next: CallNext[CallToolRequestParams, Any],
     ) -> Any:
-        if not _tracing_enabled and not metrics.is_metrics_enabled():
+        tracing_enabled = self._tracing.enabled
+        if not tracing_enabled and not metrics.is_metrics_enabled():
             return await call_next(context)
 
         tool_name = context.message.name
@@ -352,7 +393,7 @@ class ToolCallTracingMiddleware(Middleware):
                 record_exception=False,
                 set_status_on_exception=False,
             )
-            if _tracing_enabled
+            if tracing_enabled
             else nullcontext()
         )
 

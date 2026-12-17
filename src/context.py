@@ -16,7 +16,15 @@ fecha na saída (`AppContext.aclose`). Os acessores que já existiam
 assinatura e passam a ler dele; só o corpo mudou. A exceção é o backend Redis
 do health check: o acessor virou método do próprio contexto
 (`AppContext.get_redis_backend()`), e o check o obtém no momento da chamada,
-por closure (CHATR-151, decisão D5).
+por closure (CHATR-151, decisão D5). O mesmo vale para o estado de prontidão
+(`get_readiness()`) e para a sonda das tabelas externas
+(`get_external_tables_probe()`), que antes eram variáveis de módulo
+(CHATR-150, decisão D4).
+
+O que fica de fora do contexto de propósito é o `Tracing`
+(`src/observability/tracing.py`): o `TracerProvider` do OTel é global ao
+processo e `create_app()` o configura no import, antes de o lifespan trocar o
+contexto — a instância dele acompanha o provider, não o lifespan.
 
 O holder é uma variável de módulo **com dono**, não um `ContextVar`: o escopo é
 o processo inteiro, e `ContextVar.set()` dentro de um `@asynccontextmanager`
@@ -42,7 +50,10 @@ trocaria um encerramento que funciona por um que não roda (CHATR-146, C1).
 No topo, este módulo só importa a biblioteca padrão e o `loguru`: é importado
 por `checks.py`, `rmi_oauth2.py` e `bigquery.py`, e qualquer dependência de
 `src` a mais viraria ciclo. `get_redis_backend()` importa `env` e `RedisBackend`
-dentro do corpo, na primeira chamada, justamente por isso.
+dentro do corpo, na primeira chamada, justamente por isso — e
+`get_readiness()`/`get_external_tables_probe()` fazem o mesmo com
+`ReadinessState` e `ExternalTablesProbe` (`src/health/state.py` importa este
+módulo).
 """
 
 from __future__ import annotations
@@ -59,6 +70,8 @@ if TYPE_CHECKING:  # pragma: no cover - só para anotações
     from redis import Redis
     from redis.asyncio import Redis as AsyncRedis
 
+    from src.health.external_tables import ExternalTablesProbe
+    from src.health.state import ReadinessState
     from src.utils.rmi_oauth2 import OAuth2TokenManager
 
 
@@ -72,8 +85,11 @@ class AppContext:
     acessor tenta de novo na chamada seguinte, como sempre fez.
     """
 
-    #: `time.monotonic()` da criação do contexto. Ponto de partida para o
-    #: uptime do processo (CHATR-150 passa a ler daqui).
+    #: `time.monotonic()` da criação do contexto: o ponto de partida do uptime
+    #: (`src.health.state.uptime_seconds`). O lifespan cria um contexto novo na
+    #: entrada, então, com lifespan, é o start efetivo do servidor; sem ele
+    #: (`mcp.run()` local, testes), é o momento em que o contexto de processo
+    #: foi criado por `get_app_context()`.
     started_at: float = field(default_factory=time.monotonic)
 
     #: Pool de threads das leituras do BigQuery (`_get_read_executor`).
@@ -92,6 +108,14 @@ class AppContext:
 
     #: `RedisBackend` do health check (`get_redis_backend`).
     redis_backend: Optional[Any] = None
+
+    #: Flag de prontidão do processo, lida por `/health/ready`
+    #: (`get_readiness`).
+    readiness: Optional[ReadinessState] = None
+
+    #: Sonda das tabelas externas e o veredito da última rodada
+    #: (`get_external_tables_probe`).
+    external_tables_probe: Optional[ExternalTablesProbe] = None
 
     #: Single-flight do cache BigQuery: um `asyncio.Lock` por chave, e a
     #: contagem de quem o disputa. Os dois andam juntos — ver `_single_flight`.
@@ -123,6 +147,38 @@ class AppContext:
                 redis_url=env.REDIS_URL, ttl_seconds=env.REDIS_TTL_SECONDS
             )
         return self.redis_backend
+
+    def get_readiness(self) -> ReadinessState:
+        """Estado de prontidão deste contexto, criado na primeira chamada.
+
+        Começa **não pronto**: quem diz que o startup terminou é o lifespan
+        (`set_ready(True)`). Um contexto novo — o do lifespan, o de um teste —
+        nasce limpo, sem herdar a prontidão do anterior.
+
+        Pode ser chamado de threads diferentes (o `create_app()` do import, o
+        event loop), então a criação é serializada pelo `lock`: duas instâncias
+        perderiam o `set_ready(True)` dada à primeira.
+        """
+        with self.lock:
+            if self.readiness is None:
+                from src.health.state import ReadinessState
+
+                self.readiness = ReadinessState()
+            return self.readiness
+
+    def get_external_tables_probe(self) -> ExternalTablesProbe:
+        """Sonda das tabelas externas deste contexto, criada na primeira chamada.
+
+        Quem dispara o laço (o lifespan) e quem lê o veredito (o check de
+        `/health/detail`) precisam da mesma instância; ambos a pedem ao
+        contexto. Não faz I/O: só `run_loop()` sonda.
+        """
+        with self.lock:
+            if self.external_tables_probe is None:
+                from src.health.external_tables import ExternalTablesProbe
+
+                self.external_tables_probe = ExternalTablesProbe()
+            return self.external_tables_probe
 
     def shutdown_read_executor(self) -> None:
         """Encerra o pool de leituras sem esperar query pendurada.

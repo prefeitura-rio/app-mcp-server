@@ -15,11 +15,10 @@ import pytest
 import src.observability.tracing as tracing
 
 
-@pytest.fixture(autouse=True)
-def _reset_estado_do_modulo(monkeypatch):
-    """`setup_tracing()` é idempotente por flags de módulo — zera entre testes."""
-    monkeypatch.setattr(tracing, "_tracing_enabled", False)
-    monkeypatch.setattr(tracing, "_setup_attempted", False)
+@pytest.fixture
+def instancia():
+    """`Tracing` novo por teste: `setup()` é idempotente por instância (CHATR-150)."""
+    return tracing.Tracing()
 
 
 class _SpanFalso:
@@ -147,19 +146,23 @@ def test_resource_omite_atributo_vazio(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_setup_sem_endpoint_desabilita_sem_erro(monkeypatch):
+def test_instancia_nova_nasce_desabilitada(instancia):
+    assert instancia.enabled is False
+
+
+def test_setup_sem_endpoint_desabilita_sem_erro(instancia, monkeypatch):
     _configurar_env(monkeypatch, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="")
 
-    assert tracing.setup_tracing() is False
-    assert tracing.is_tracing_enabled() is False
+    assert instancia.setup() is False
+    assert instancia.enabled is False
 
 
-def test_setup_publica_resource_completo(monkeypatch):
+def test_setup_publica_resource_completo(instancia, monkeypatch):
     _neutralizar_sdk(monkeypatch)
     _configurar_env(monkeypatch, ENVIRONMENT="prod", K8S_POD_NAME="mcp-1")
 
-    assert tracing.setup_tracing() is True
-    assert tracing.is_tracing_enabled() is True
+    assert instancia.setup() is True
+    assert instancia.enabled is True
     assert _ResourceFalso.ultima_chamada == {
         "service.name": "app-mcp-server",
         "deployment.environment": "prod",
@@ -167,7 +170,7 @@ def test_setup_publica_resource_completo(monkeypatch):
     }
 
 
-def test_setup_acrescenta_o_path_de_traces_ao_endpoint(monkeypatch):
+def test_setup_acrescenta_o_path_de_traces_ao_endpoint(instancia, monkeypatch):
     capturado = {}
 
     _neutralizar_sdk(monkeypatch)
@@ -180,12 +183,12 @@ def test_setup_acrescenta_o_path_de_traces_ao_endpoint(monkeypatch):
         OTEL_EXPORTER_OTLP_TRACES_HEADERS="signoz-access-token=abc,ignorado",
     )
 
-    assert tracing.setup_tracing() is True
+    assert instancia.setup() is True
     assert capturado["endpoint"] == "http://collector:4318/v1/traces"
     assert capturado["headers"] == {"signoz-access-token": "abc"}
 
 
-def test_setup_e_idempotente(monkeypatch):
+def test_setup_e_idempotente(instancia, monkeypatch):
     chamadas = []
 
     _neutralizar_sdk(monkeypatch)
@@ -194,12 +197,50 @@ def test_setup_e_idempotente(monkeypatch):
     )
     _configurar_env(monkeypatch)
 
-    assert tracing.setup_tracing() is True
-    assert tracing.setup_tracing() is True
+    assert instancia.setup() is True
+    assert instancia.setup() is True
     assert len(chamadas) == 1
 
 
-def test_setup_engole_falha_e_mantem_a_app_de_pe(monkeypatch):
+def test_setup_sem_endpoint_tambem_nao_tenta_de_novo(instancia, monkeypatch):
+    """A primeira tentativa vale: o resultado negativo também é lembrado."""
+    _configurar_env(monkeypatch, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="")
+    assert instancia.setup() is False
+
+    _neutralizar_sdk(monkeypatch)
+    _configurar_env(monkeypatch)
+
+    assert instancia.setup() is False
+    assert instancia.enabled is False
+
+
+def test_instancias_nao_compartilham_estado(monkeypatch):
+    _neutralizar_sdk(monkeypatch)
+    _configurar_env(monkeypatch)
+    configurada = tracing.Tracing()
+    intacta = tracing.Tracing()
+
+    assert configurada.setup() is True
+
+    assert configurada.enabled is True
+    assert intacta.enabled is False
+
+
+def test_instancia_ja_habilitada_nao_toca_no_sdk(monkeypatch):
+    """`Tracing(enabled=True)` é o atalho dos testes: nada de provider."""
+    chamadas = []
+    monkeypatch.setattr(
+        tracing.trace, "set_tracer_provider", lambda _p: chamadas.append(_p)
+    )
+
+    ligada = tracing.Tracing(enabled=True)
+
+    assert ligada.enabled is True
+    assert ligada.setup() is True
+    assert chamadas == []
+
+
+def test_setup_engole_falha_e_mantem_a_app_de_pe(instancia, monkeypatch):
     """Tracing é opt-in: uma falha aqui não pode derrubar o servidor."""
 
     def _explode(**_kwargs):
@@ -209,8 +250,35 @@ def test_setup_engole_falha_e_mantem_a_app_de_pe(monkeypatch):
     monkeypatch.setattr(tracing, "OTLPSpanExporter", _explode)
     _configurar_env(monkeypatch)
 
-    assert tracing.setup_tracing() is False
+    assert instancia.setup() is False
+    assert instancia.enabled is False
+
+
+# ---------------------------------------------------------------------------
+# Instância do processo e wrappers públicos
+# ---------------------------------------------------------------------------
+
+
+def test_get_tracing_devolve_sempre_a_instancia_do_processo():
+    assert tracing.get_tracing() is tracing.get_tracing()
+    assert isinstance(tracing.get_tracing(), tracing.Tracing)
+
+
+def test_wrappers_publicos_delegam_a_instancia_do_processo(monkeypatch):
+    """`setup_tracing()`/`is_tracing_enabled()` só repassam à instância.
+
+    Troca-se `get_tracing` (função pública) por uma instância do teste, para
+    não deixar o provider global do processo configurado.
+    """
+    _neutralizar_sdk(monkeypatch)
+    _configurar_env(monkeypatch)
+    do_processo = tracing.Tracing()
+    monkeypatch.setattr(tracing, "get_tracing", lambda: do_processo)
+
     assert tracing.is_tracing_enabled() is False
+    assert tracing.setup_tracing() is True
+    assert tracing.is_tracing_enabled() is True
+    assert do_processo.enabled is True
 
 
 # ---------------------------------------------------------------------------
@@ -303,9 +371,8 @@ async def test_middleware_e_passthrough_com_tracing_desligado(monkeypatch):
     async def _call_next(_ctx):
         return "ok"
 
-    resultado = await tracing.ToolCallTracingMiddleware().on_call_tool(
-        _ContextoFalso(), _call_next
-    )
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing())
+    resultado = await middleware.on_call_tool(_ContextoFalso(), _call_next)
 
     assert resultado == "ok"
     assert tracer.spans == {}
@@ -313,7 +380,6 @@ async def test_middleware_e_passthrough_com_tracing_desligado(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_middleware_registra_sucesso(monkeypatch):
-    monkeypatch.setattr(tracing, "_tracing_enabled", True)
     tracer = _TracerFalso()
     monkeypatch.setattr(tracing, "get_tracer", lambda: tracer)
 
@@ -323,9 +389,8 @@ async def test_middleware_registra_sucesso(monkeypatch):
     contexto = _ContextoFalso(
         name="equipments_instructions", arguments={"user_id": "5521999999999"}
     )
-    resultado = await tracing.ToolCallTracingMiddleware().on_call_tool(
-        contexto, _call_next
-    )
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
+    resultado = await middleware.on_call_tool(contexto, _call_next)
 
     span = tracer.spans["mcp.tool_call"][0]
     assert resultado == "ok"
@@ -338,7 +403,6 @@ async def test_middleware_registra_sucesso(monkeypatch):
 @pytest.mark.asyncio
 async def test_middleware_marca_erro_e_reergue(monkeypatch):
     """A tool tem de continuar falhando como antes — o span é observação, não controle."""
-    monkeypatch.setattr(tracing, "_tracing_enabled", True)
     tracer = _TracerFalso()
     monkeypatch.setattr(tracing, "get_tracer", lambda: tracer)
 
@@ -347,10 +411,9 @@ async def test_middleware_marca_erro_e_reergue(monkeypatch):
     async def _call_next(_ctx):
         raise erro
 
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
     with pytest.raises(RuntimeError, match="tool quebrou"):
-        await tracing.ToolCallTracingMiddleware().on_call_tool(
-            _ContextoFalso(arguments=None), _call_next
-        )
+        await middleware.on_call_tool(_ContextoFalso(arguments=None), _call_next)
 
     span = tracer.spans["mcp.tool_call"][0]
     assert span.attrs["mcp.tool.success"] is False
