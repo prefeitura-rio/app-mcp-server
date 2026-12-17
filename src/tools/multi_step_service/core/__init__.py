@@ -4,7 +4,12 @@ Core components do framework multi-step service.
 
 from functools import lru_cache
 
-from src.tools.multi_step_service.core.base_workflow import BaseWorkflow, handle_errors
+from src.tools.multi_step_service.core.base_workflow import (
+    BaseWorkflow,
+    EntradaInvalidaError,
+    handle_errors,
+    validar_payload,
+)
 from src.tools.multi_step_service.core.step_navigator import StepNavigator
 from src.tools.multi_step_service.core.models import (
     ServiceState,
@@ -94,6 +99,8 @@ def __getattr__(name: str):
 __all__ = [
     "BaseWorkflow",
     "handle_errors",
+    "EntradaInvalidaError",
+    "validar_payload",
     "StepNavigator",
     "ServiceState",
     "AgentResponse",
