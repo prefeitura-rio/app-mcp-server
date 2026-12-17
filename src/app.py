@@ -20,7 +20,10 @@ from src.utils.log import logger
 from src.config.settings import Settings
 from src.middleware.http_guard import require_authenticated
 from src.middleware.hybrid_verifier import HybridTokenVerifier
-from src.middleware.request_context import RequestContextMiddleware
+from src.middleware.request_context import (
+    RequestContextMiddleware,
+    com_contexto_de_request,
+)
 from src.observability.metrics import setup_metrics
 from src.observability.tracing import (
     ToolCallTracingMiddleware,
@@ -288,12 +291,12 @@ def create_app() -> FastMCP:
     }
     # O `FastMCP` de `mcp.server.fastmcp` (IS_LOCAL) não tem middleware: o
     # construtor não aceita `middleware=` e o `TypeError` derrubaria o import.
-    # Localmente os `ContextVar`s de `request_context` ficam sem valor — ver o
-    # docstring daquele módulo.
+    # Localmente o contexto de request vem de um wrapper por tool, aplicado em
+    # `conditional_mcp_tool` (CHATR-498) — ver o docstring de `request_context`.
     if IS_LOCAL:
         logger.info(
             "IS_LOCAL: o FastMCP do SDK não suporta middleware; o contexto de "
-            "request (user_id/request_id) não será populado."
+            "request (user_id/request_id) é publicado por wrapper em cada tool."
         )
     else:
         mcp_kwargs["middleware"] = mcp_middleware
@@ -318,6 +321,12 @@ def create_app() -> FastMCP:
                 # esse texto e o planner depende dele. Passar a docstring
                 # inteira mantém o wire igual ao do fastmcp 2.
                 kwargs.setdefault("description", inspect.getdoc(func))
+                # Sem middleware no SDK local, o contexto de request entra por
+                # um wrapper da tool. Depois do `getdoc` acima, que lê a função
+                # original; o wrapper preserva a assinatura, então o schema
+                # publicado não muda. Em produção o middleware faz o trabalho.
+                if IS_LOCAL:
+                    func = com_contexto_de_request(func)
                 return mcp.tool(**kwargs)(func)
             else:
                 logger.info(f"Tool '{tool_name}' excluded from registration")

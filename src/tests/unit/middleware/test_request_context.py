@@ -5,9 +5,13 @@ O middleware publica `user_id` e `request_id` da tool call em `ContextVar`s
 extração própria do tracing), o `request_id`, o reset em sucesso e em
 exceção, o isolamento entre chamadas concorrentes, a travessia do executor e o
 caminho completo por um `FastMCP` real. Todos os ids são sintéticos.
+
+O miolo set/reset (`contexto_de_request`) e o wrapper por tool do `IS_LOCAL`
+(`com_contexto_de_request`, CHATR-498) têm as próprias seções no fim do arquivo.
 """
 
 import asyncio
+import inspect
 import types
 
 import pytest
@@ -17,6 +21,8 @@ from mcp.types import CallToolRequestParams
 from src.middleware.request_context import (
     UNKNOWN_USER_ID,
     RequestContextMiddleware,
+    com_contexto_de_request,
+    contexto_de_request,
     get_request_id,
     get_user_id,
 )
@@ -306,3 +312,231 @@ async def test_chamadas_concorrentes_pelo_servidor_nao_se_misturam():
     assert a.data["user_id"] == "usuario-a"
     assert b.data["user_id"] == "usuario-b"
     assert a.data["request_id"] != b.data["request_id"]
+
+
+# ---------------------------------------------------------------------------
+# contexto_de_request: o miolo que o middleware e o wrapper do IS_LOCAL dividem
+# ---------------------------------------------------------------------------
+
+
+def test_contexto_de_request_seta_dentro_do_bloco_e_reseta_fora():
+    with contexto_de_request({"user_id": "usuario-sintetico-001"}, "req-1"):
+        assert get_user_id() == "usuario-sintetico-001"
+        assert get_request_id() == "req-1"
+
+    assert get_user_id() == UNKNOWN_USER_ID
+    assert get_request_id() is None
+
+
+def test_contexto_de_request_reseta_quando_o_bloco_levanta():
+    with pytest.raises(RuntimeError, match="quebrou"):
+        with contexto_de_request({"user_id": "usuario-sintetico-001"}, "req-1"):
+            raise RuntimeError("quebrou")
+
+    assert get_user_id() == UNKNOWN_USER_ID
+    assert get_request_id() is None
+
+
+def test_contexto_de_request_aninhado_devolve_o_valor_da_externa():
+    with contexto_de_request({"user_id": "usuario-externo"}, "req-externa"):
+        with contexto_de_request({"user_id": "usuario-interno"}, "req-interna"):
+            assert (get_user_id(), get_request_id()) == (
+                "usuario-interno",
+                "req-interna",
+            )
+        assert (get_user_id(), get_request_id()) == ("usuario-externo", "req-externa")
+
+
+# ---------------------------------------------------------------------------
+# com_contexto_de_request: o wrapper por tool que o IS_LOCAL usa no lugar do
+# middleware (o FastMCP do SDK local não tem middleware)
+# ---------------------------------------------------------------------------
+
+
+def _tool_sincrona(user_id: str, extra: int = 0) -> dict:
+    """Tool síncrona sintética: devolve o que o contexto mostra lá dentro."""
+    return {
+        "user_id": get_user_id(),
+        "request_id": get_request_id(),
+        "extra": extra,
+    }
+
+
+async def _tool_assincrona(user_id: str, extra: int = 0) -> dict:
+    """Tool `async` sintética: devolve o que o contexto mostra lá dentro."""
+    await asyncio.sleep(0)
+    return {
+        "user_id": get_user_id(),
+        "request_id": get_request_id(),
+        "extra": extra,
+    }
+
+
+def _tool_sem_user_id(a: float, b: float) -> dict:
+    """Tool sintética sem `user_id` na assinatura (como as de calculadora)."""
+    return {"user_id": get_user_id(), "request_id": get_request_id(), "soma": a + b}
+
+
+def _volta_ao_padrao():
+    assert get_user_id() == UNKNOWN_USER_ID
+    assert get_request_id() is None
+
+
+def test_wrapper_sincrono_publica_o_contexto_e_o_reseta():
+    resultado = com_contexto_de_request(_tool_sincrona)(user_id="usuario-sintetico-001")
+
+    assert resultado["user_id"] == "usuario-sintetico-001"
+    assert len(resultado["request_id"]) == 32
+    _volta_ao_padrao()
+
+
+@pytest.mark.asyncio
+async def test_wrapper_assincrono_publica_o_contexto_e_o_reseta():
+    resultado = await com_contexto_de_request(_tool_assincrona)(
+        user_id="usuario-sintetico-001"
+    )
+
+    assert resultado["user_id"] == "usuario-sintetico-001"
+    assert len(resultado["request_id"]) == 32
+    _volta_ao_padrao()
+
+
+def test_wrapper_acha_o_user_id_passado_por_posicao():
+    """O SDK chama a tool por nome, mas quem a chama direto pode usar posição."""
+    resultado = com_contexto_de_request(_tool_sincrona)("usuario-sintetico-002", 7)
+
+    assert resultado["user_id"] == "usuario-sintetico-002"
+    assert resultado["extra"] == 7
+
+
+def test_wrapper_de_tool_sem_user_id_enxerga_unknown_mas_tem_request_id():
+    resultado = com_contexto_de_request(_tool_sem_user_id)(1, 2)
+
+    assert resultado["user_id"] == UNKNOWN_USER_ID
+    assert len(resultado["request_id"]) == 32
+    assert resultado["soma"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_id", ["", None], ids=["vazio", "none"])
+async def test_wrapper_trata_user_id_vazio_como_sem_usuario(user_id):
+    """Mesma regra do middleware: vazio e `None` valem "sem usuário"."""
+    sincrono = com_contexto_de_request(_tool_sincrona)(user_id=user_id)
+    assincrono = await com_contexto_de_request(_tool_assincrona)(user_id=user_id)
+
+    assert sincrono["user_id"] == assincrono["user_id"] == UNKNOWN_USER_ID
+
+
+def test_wrapper_converte_user_id_nao_textual_como_o_middleware():
+    resultado = com_contexto_de_request(_tool_sincrona)(user_id=123)
+
+    assert resultado["user_id"] == "123"
+
+
+def test_wrapper_gera_um_request_id_novo_por_chamada():
+    tool = com_contexto_de_request(_tool_sincrona)
+
+    ids = {tool(user_id="usuario-sintetico-001")["request_id"] for _ in range(5)}
+
+    assert len(ids) == 5
+
+
+def test_wrapper_sincrono_reseta_o_contexto_quando_a_tool_levanta():
+    visto = {}
+
+    def _quebra(user_id: str):
+        visto["user_id"] = get_user_id()
+        raise RuntimeError("tool quebrou")
+
+    with pytest.raises(RuntimeError, match="tool quebrou"):
+        com_contexto_de_request(_quebra)(user_id="usuario-sintetico-001")
+
+    assert visto["user_id"] == "usuario-sintetico-001"
+    _volta_ao_padrao()
+
+
+@pytest.mark.asyncio
+async def test_wrapper_assincrono_reseta_o_contexto_quando_a_tool_levanta():
+    visto = {}
+
+    async def _quebra(user_id: str):
+        visto["user_id"] = get_user_id()
+        raise RuntimeError("tool quebrou")
+
+    with pytest.raises(RuntimeError, match="tool quebrou"):
+        await com_contexto_de_request(_quebra)(user_id="usuario-sintetico-001")
+
+    assert visto["user_id"] == "usuario-sintetico-001"
+    _volta_ao_padrao()
+
+
+def test_wrapper_nao_mascara_a_chamada_que_nao_casa_com_a_assinatura():
+    """Argumento inesperado: o `TypeError` é o da tool, e o contexto não sobra."""
+    tool = com_contexto_de_request(_tool_sincrona)
+
+    with pytest.raises(TypeError, match="inesperado"):
+        tool(user_id="usuario-sintetico-001", inesperado=1)
+
+    _volta_ao_padrao()
+
+
+@pytest.mark.asyncio
+async def test_wrapper_assincrono_nao_deixa_o_contexto_vazar_entre_concorrentes():
+    """Duas chamadas em voo ao mesmo tempo, cada uma com o próprio usuário."""
+    ambas_dentro = asyncio.Event()
+    dentro = 0
+
+    async def _tool(user_id: str):
+        nonlocal dentro
+        dentro += 1
+        if dentro == 2:
+            ambas_dentro.set()
+        # Só segue quando as duas já setaram o contexto: se ele fosse
+        # compartilhado, a segunda sobrescreveria a primeira aqui.
+        await asyncio.wait_for(ambas_dentro.wait(), timeout=5)
+        await asyncio.sleep(0)
+        return get_user_id(), get_request_id()
+
+    tool = com_contexto_de_request(_tool)
+
+    a, b = await asyncio.gather(tool(user_id="usuario-a"), tool(user_id="usuario-b"))
+
+    assert a[0] == "usuario-a"
+    assert b[0] == "usuario-b"
+    assert a[1] != b[1]
+    _volta_ao_padrao()
+
+
+@pytest.mark.asyncio
+async def test_wrapper_assincrono_leva_o_contexto_ao_executor():
+    async def _tool(user_id: str):
+        loop = asyncio.get_running_loop()
+        return await run_in_executor_with_context(
+            loop, None, lambda: (get_user_id(), get_request_id())
+        )
+
+    na_thread = await com_contexto_de_request(_tool)(user_id="usuario-sintetico-001")
+
+    assert na_thread[0] == "usuario-sintetico-001"
+    assert len(na_thread[1]) == 32
+
+
+@pytest.mark.parametrize("original", [_tool_sincrona, _tool_assincrona])
+def test_wrapper_preserva_nome_docstring_e_assinatura(original):
+    """O SDK deriva o schema do `inspect.signature`, que segue `__wrapped__`."""
+    embrulhada = com_contexto_de_request(original)
+
+    assert embrulhada is not original
+    assert embrulhada.__wrapped__ is original
+    assert embrulhada.__name__ == original.__name__
+    assert embrulhada.__qualname__ == original.__qualname__
+    assert embrulhada.__doc__ == original.__doc__
+    assert embrulhada.__annotations__ == original.__annotations__
+    assert inspect.signature(embrulhada) == inspect.signature(original)
+    assert inspect.signature(embrulhada, eval_str=True) == inspect.signature(
+        original, eval_str=True
+    )
+    # O SDK escolhe entre `await` e chamada direta por este predicado.
+    assert inspect.iscoroutinefunction(embrulhada) == inspect.iscoroutinefunction(
+        original
+    )

@@ -8,10 +8,10 @@ quem está abaixo da fronteira (log, span, código que apenas o repassava) lê
 
 Duas propriedades importam:
 
-- **Escopo de request.** O middleware seta os `ContextVar`s com `set()` e
-  restaura o valor anterior com o token no `finally`, inclusive em exceção, e
-  cada chamada de tool roda na própria task, então o contexto não vaza de uma
-  chamada para outra.
+- **Escopo de request.** `contexto_de_request()` seta os `ContextVar`s com
+  `set()` e restaura o valor anterior com o token no `finally`, inclusive em
+  exceção, e cada chamada de tool roda na própria task, então o contexto não
+  vaza de uma chamada para outra.
 - **Atravessa o executor.** `ContextVar` acompanha o `await`, mas não o
   `loop.run_in_executor`; `src.utils.executor.run_in_executor_with_context`
   copia o contexto para a thread.
@@ -22,14 +22,21 @@ leva, as métricas não).
 
 Execução local (`IS_LOCAL=true`): o `FastMCP` de `mcp.server.fastmcp` não tem
 middleware (o construtor não aceita `middleware=`), então o `create_app()` não
-o anexa e os `ContextVar`s ficam sem valor nessa execução: `get_user_id()` devolve
-`"unknown"` e `get_request_id()`, `None`. Em produção, e em qualquer ambiente com o
-`fastmcp` do pacote, o middleware é sempre anexado.
+anexa o `RequestContextMiddleware` nessa execução. O contexto vem do mesmo
+`contexto_de_request()`, aplicado por tool em `com_contexto_de_request()`
+(CHATR-498), e a tool enxerga os mesmos valores que em produção. A diferença é
+o `request_id`: o SDK local não expõe o id JSON-RPC, então o wrapper gera um
+UUID por chamada. Em produção, e em qualquer ambiente com o `fastmcp` do
+pacote, o middleware é o caminho e o wrapper não entra.
 """
 
 from __future__ import annotations
 
+import functools
+import inspect
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -71,6 +78,78 @@ def _user_id_dos_argumentos(arguments: dict[str, Any] | None) -> str | None:
     return str(valor) if valor else None
 
 
+def _request_id_gerado() -> str:
+    """`request_id` próprio, para quando não há um id de requisição MCP a usar."""
+    return uuid.uuid4().hex
+
+
+@contextmanager
+def contexto_de_request(
+    arguments: dict[str, Any] | None, request_id: str
+) -> Iterator[None]:
+    """Publica `user_id` (dos `arguments` da tool) e `request_id` no bloco.
+
+    É o miolo comum ao `RequestContextMiddleware` (produção) e ao
+    `com_contexto_de_request` (`IS_LOCAL`): um só lugar que seta os
+    `ContextVar`s e os restaura por token no `finally`, inclusive em exceção,
+    devolvendo à chamada externa o valor que ela tinha (o reset é por token,
+    não por "limpar").
+
+    Síncrono de propósito: `ContextVar.set()` não suspende, então o mesmo
+    gerenciador serve a tools síncronas e a `async`, e o `await` dentro do
+    bloco continua na mesma task, no mesmo contexto.
+    """
+    user_token = _user_id.set(_user_id_dos_argumentos(arguments))
+    request_token = _request_id.set(request_id)
+    try:
+        yield
+    finally:
+        _request_id.reset(request_token)
+        _user_id.reset(user_token)
+
+
+def com_contexto_de_request(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Embrulha uma tool para que ela rode dentro de `contexto_de_request()`.
+
+    Só para o `IS_LOCAL`, cujo `FastMCP` não tem middleware (CHATR-498). Por
+    chamada, extrai `user_id` dos argumentos da tool, ligados pela assinatura
+    (a tool recebe `user_id` por nome ou por posição, e o middleware o lê do
+    dicionário de argumentos), gera um `request_id` (o SDK local não expõe o
+    id JSON-RPC) e executa a tool no contexto.
+
+    Preserva nome, docstring, anotações e `__wrapped__`: o SDK deriva o schema
+    do `inspect.signature`, que segue `__wrapped__`, então o `tools/list` sai
+    igual ao da função sem o wrapper. Tool síncrona continua síncrona e `async`
+    continua `async`, porque o SDK escolhe entre `await` e chamada direta pelo
+    tipo da função registrada.
+    """
+    assinatura = inspect.signature(func)
+
+    def _argumentos(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return dict(assinatura.bind_partial(*args, **kwargs).arguments)
+        except TypeError:
+            # Chamada que não casa com a assinatura: a própria tool levantará o
+            # erro. Aqui basta não mascará-lo, e os kwargs ainda dizem o usuário.
+            return kwargs
+
+    if inspect.iscoroutinefunction(func):
+
+        @functools.wraps(func)
+        async def _tool_async(*args: Any, **kwargs: Any) -> Any:
+            with contexto_de_request(_argumentos(args, kwargs), _request_id_gerado()):
+                return await func(*args, **kwargs)
+
+        return _tool_async
+
+    @functools.wraps(func)
+    def _tool_sync(*args: Any, **kwargs: Any) -> Any:
+        with contexto_de_request(_argumentos(args, kwargs), _request_id_gerado()):
+            return func(*args, **kwargs)
+
+    return _tool_sync
+
+
 def _request_id_do_contexto(context: MiddlewareContext[Any]) -> str:
     """`request_id` do FastMCP, ou um gerado quando ele não está disponível.
 
@@ -86,7 +165,7 @@ def _request_id_do_contexto(context: MiddlewareContext[Any]) -> str:
             return str(fastmcp_context.request_id)
         except RuntimeError:
             pass
-    return uuid.uuid4().hex
+    return _request_id_gerado()
 
 
 class RequestContextMiddleware(Middleware):
@@ -102,13 +181,7 @@ class RequestContextMiddleware(Middleware):
         context: MiddlewareContext[CallToolRequestParams],
         call_next: CallNext[CallToolRequestParams, Any],
     ) -> Any:
-        user_id = _user_id_dos_argumentos(context.message.arguments)
-        request_id = _request_id_do_contexto(context)
-
-        user_token = _user_id.set(user_id)
-        request_token = _request_id.set(request_id)
-        try:
+        with contexto_de_request(
+            context.message.arguments, _request_id_do_contexto(context)
+        ):
             return await call_next(context)
-        finally:
-            _request_id.reset(request_token)
-            _user_id.reset(user_token)
