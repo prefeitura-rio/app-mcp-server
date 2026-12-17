@@ -9,10 +9,13 @@ from src.health import preflight
 
 
 @pytest.fixture(autouse=True)
-def _reset_gcp_cache():
-    preflight.reset_gcp_credentials_cache()
+def _reset_gcp_cache(monkeypatch):
+    preflight._gcp_credentials_verdict.cache_clear()
+    # O veredito do ADC é um global (fora do `lru_cache`); `monkeypatch` o
+    # devolve ao valor de antes ao fim do teste.
+    monkeypatch.setattr(preflight, "_google_adc_verdict", None)
     yield
-    preflight.reset_gcp_credentials_cache()
+    preflight._gcp_credentials_verdict.cache_clear()
 
 
 @pytest.fixture

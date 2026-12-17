@@ -33,14 +33,14 @@ def sem_config_de_gcp(monkeypatch, tmp_path):
     """Ambiente de cada caso sem interferência de `.env` local.
 
     `env.py` carrega `src/config/.env` e `getenv_or_action` lê `.env` (com
-    cache em `infisical._env_cache`), os dois relativos ao diretório corrente:
+    cache em `infisical._read_dotenv`), os dois relativos ao diretório corrente:
     rodando de um diretório vazio e com o cache zerado, só vale o que o teste
     define. As duas chaves entram preenchidas porque o modo `key` as exige.
     """
     from src.utils import infisical
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(infisical, "_env_cache", {})
+    infisical._read_dotenv.cache_clear()
     for nome in (
         "GOOGLE_AUTH_MODE",
         "BIGQUERY_PROJECT_ID",
@@ -50,6 +50,8 @@ def sem_config_de_gcp(monkeypatch, tmp_path):
         monkeypatch.delenv(nome, raising=False)
     monkeypatch.setenv("GCP_SERVICE_ACCOUNT_CREDENTIALS", "e30=")
     monkeypatch.setenv("WORKFLOWS_GCP_SERVICE_ACCOUNT", "test-workflows-sa")
+    yield
+    infisical._read_dotenv.cache_clear()
 
 
 @pytest.mark.parametrize("valor", [None, "", "   "])

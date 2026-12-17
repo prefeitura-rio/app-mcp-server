@@ -25,6 +25,7 @@ import base64
 import json
 import os
 import sys
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import List, Mapping, Optional, Tuple
@@ -90,8 +91,6 @@ REQUIRED_ENV_VARS_BY_AUTH_MODE: Mapping[str, tuple[str, ...]] = MappingProxyType
 # Arquivos lidos por src/tools/multi_step_service/workflows/poda_de_arvore.
 REQUIRED_DATA_FILES: tuple[str, ...] = ("bairros.json", "logradouros.json")
 
-# (valor bruto da credencial, veredito) — ver `check_gcp_credentials`.
-_gcp_credentials_verdict: Optional[Tuple[str, Optional[str]]] = None
 # Veredito de `google.auth.default()` — ver `check_google_adc`.
 _google_adc_verdict: Optional[Tuple[Optional[str]]] = None
 
@@ -152,8 +151,6 @@ def check_gcp_credentials() -> Optional[str]:
     dentro do event loop. Como mesma entrada dá mesmo veredito, e a rotação
     de credencial pelo Infisical reinicia o pod, o cache nunca fica obsoleto.
     """
-    global _gcp_credentials_verdict
-
     if get_google_auth_mode() != google_auth.MODE_KEY:
         return None  # no modo `adc` a chave é ignorada; modo inválido já reportado
 
@@ -161,19 +158,18 @@ def check_gcp_credentials() -> Optional[str]:
     if not raw:
         return None  # já reportado por check_required_env
 
-    if _gcp_credentials_verdict is not None and _gcp_credentials_verdict[0] == raw:
-        return _gcp_credentials_verdict[1]
-
-    verdict = _validate_gcp_credentials(raw)
-    _gcp_credentials_verdict = (raw, verdict)
-    return verdict
+    return _gcp_credentials_verdict(raw)
 
 
-def reset_gcp_credentials_cache() -> None:
-    """Descarta os vereditos memoizados (usado nos testes)."""
-    global _gcp_credentials_verdict, _google_adc_verdict
-    _gcp_credentials_verdict = None
-    _google_adc_verdict = None
+@lru_cache(maxsize=1)
+def _gcp_credentials_verdict(raw: str) -> Optional[str]:
+    """Veredito de `_validate_gcp_credentials`, memoizado pelo valor bruto.
+
+    O valor da credencial é o próprio argumento: valor novo invalida a entrada
+    anterior (`maxsize=1`), valor igual reaproveita. Nos testes, o descarte é
+    `_gcp_credentials_verdict.cache_clear()`.
+    """
+    return _validate_gcp_credentials(raw)
 
 
 def check_google_adc() -> Optional[str]:
