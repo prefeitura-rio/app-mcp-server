@@ -12,8 +12,11 @@ Como o contexto chega aos call sites
 Um **holder único** (`_app_context`, neste módulo) guarda o `AppContext` do
 processo. O lifespan do servidor o preenche na entrada (`set_app_context`) e o
 fecha na saída (`AppContext.aclose`). Os acessores que já existiam
-(`_get_read_executor()`, `_get_redis_backend()`, `get_async_redis_client()`,
-...) mantêm nome e assinatura e passam a ler dele; só o corpo mudou.
+(`_get_read_executor()`, `get_async_redis_client()`, ...) mantêm nome e
+assinatura e passam a ler dele; só o corpo mudou. A exceção é o backend Redis
+do health check: o acessor virou método do próprio contexto
+(`AppContext.get_redis_backend()`), e o check o obtém no momento da chamada,
+por closure (CHATR-151, decisão D5).
 
 O holder é uma variável de módulo **com dono**, não um `ContextVar`: o escopo é
 o processo inteiro, e `ContextVar.set()` dentro de um `@asynccontextmanager`
@@ -36,9 +39,10 @@ sair de `serve()`. O flush de escrita tem encerramento próprio, em
 `src/utils/bigquery.py`, justamente por isso — mover esse bloco para cá
 trocaria um encerramento que funciona por um que não roda (CHATR-146, C1).
 
-Este módulo só importa a biblioteca padrão e o `loguru`: é importado por
-`checks.py`, `rmi_oauth2.py` e `bigquery.py`, e qualquer dependência de
-`src` a mais viraria ciclo.
+No topo, este módulo só importa a biblioteca padrão e o `loguru`: é importado
+por `checks.py`, `rmi_oauth2.py` e `bigquery.py`, e qualquer dependência de
+`src` a mais viraria ciclo. `get_redis_backend()` importa `env` e `RedisBackend`
+dentro do corpo, na primeira chamada, justamente por isso.
 """
 
 from __future__ import annotations
@@ -86,7 +90,7 @@ class AppContext:
     #: Gerenciador do token OAuth2 da API RMI (`get_rmi_access_token`).
     token_manager: Optional[OAuth2TokenManager] = None
 
-    #: `RedisBackend` do health check (`_get_redis_backend`).
+    #: `RedisBackend` do health check (`get_redis_backend`).
     redis_backend: Optional[Any] = None
 
     #: Single-flight do cache BigQuery: um `asyncio.Lock` por chave, e a
@@ -99,6 +103,26 @@ class AppContext:
     lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )
+
+    def get_redis_backend(self) -> Any:
+        """Backend Redis dedicado ao health check, criado uma única vez.
+
+        O cliente mantém um pool de conexões, e recriá-lo a cada probe vazaria
+        conexões. Por isso mora aqui, e não numa variável de módulo: o
+        lifespan o fecha em `aclose()`, e um contexto novo (um teste, um
+        `set_app_context`) começa sem ele.
+
+        Chamado só do event loop (o check e a readiness são `async`), então
+        dispensa o `lock` — não há `await` entre ler e preencher o campo.
+        """
+        if self.redis_backend is None:
+            from src.config import env
+            from src.tools.multi_step_service.core.state import RedisBackend
+
+            self.redis_backend = RedisBackend(
+                redis_url=env.REDIS_URL, ttl_seconds=env.REDIS_TTL_SECONDS
+            )
+        return self.redis_backend
 
     def shutdown_read_executor(self) -> None:
         """Encerra o pool de leituras sem esperar query pendurada.

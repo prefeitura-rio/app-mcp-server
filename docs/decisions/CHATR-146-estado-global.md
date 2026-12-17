@@ -138,6 +138,8 @@ Para [state.py](../../src/health/state.py), [external_tables.py](../../src/healt
 health_registry.register("redis", lambda: check_redis(ctx.redis_backend))
 ```
 
+**Entregue.** `check_redis(backend)` recebe o backend por parâmetro, e `make_redis_check()` devolve a closure que o registry e a readiness (`state.py`) chamam sem argumentos. Um desvio do trecho acima, deliberado: a closure **não captura** o `AppContext` no registro, e sim o resolve a cada chamada (`get_app_context().get_redis_backend()`). `create_app()` registra os checks no import, antes de o lifespan instalar o `AppContext` do processo; capturar ali deixaria o check com um contexto que o lifespan nunca fecha. A criação preguiçosa do backend virou método do contexto (`AppContext.get_redis_backend()`), junto do `aclose()` que o fecha. `_get_redis_backend()` saiu de `checks.py`.
+
 ### D6 — `@lru_cache` no lugar de `global` para memoização pura (CHATR-152)
 
 `_gcp_credentials_verdict`, `_env_cache` e `_tools_description_cache` são memoização pura: mesma entrada, mesma saída. `@lru_cache` expressa isso melhor, é thread-safe e já traz `.cache_clear()` para os testes. O padrão já existe no repositório em `get_bigquery_client()`; é uniformizar.

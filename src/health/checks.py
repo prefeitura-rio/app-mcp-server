@@ -25,40 +25,25 @@ from src.observability import metrics
 from src.utils.log import logger
 
 
-def _get_redis_backend():
-    """Backend Redis dedicado ao health check, criado uma única vez.
-
-    O cliente mantém um pool de conexões, e recriá-lo a cada probe vazaria
-    conexões. Fica no `AppContext` (ver `src/context.py`), que o lifespan fecha
-    no shutdown.
-    """
-    ctx = get_app_context()
-    if ctx.redis_backend is None:
-        from src.config import env
-        from src.tools.multi_step_service.core.state import RedisBackend
-
-        ctx.redis_backend = RedisBackend(
-            redis_url=env.REDIS_URL, ttl_seconds=env.REDIS_TTL_SECONDS
-        )
-    return ctx.redis_backend
-
-
-async def check_redis() -> CheckStatus:
+async def check_redis(backend: Any) -> CheckStatus:
     """`PING` no Redis, reusando o `health_check()` do backend de workflows.
+
+    Recebe o backend por parâmetro (CHATR-151): quem o obtém é a closure de
+    `make_redis_check`, no momento da chamada.
 
     Em produção o `StateManager` roda em `StateMode.REDIS` sem fallback para
     JSON, então Redis fora do ar quebra a tool `multi_step_service` inteira —
     e apenas ela.
 
     Chamado tanto por `/health/detail` (via `health_registry`) quanto por
-    `/health/ready` (via `src/health/state.py::evaluate_readiness`), então a
-    métrica de dependência gravada aqui (`mcp.dependency.*`, ver
-    `src/observability/metrics.py`) cobre os dois caminhos sem duplicação.
+    `/health/ready` (via `src/health/state.py::evaluate_readiness`), sempre pela
+    closure de `make_redis_check`, então a métrica de dependência gravada aqui
+    (`mcp.dependency.*`, ver `src/observability/metrics.py`) cobre os dois
+    caminhos sem duplicação.
     Também é registrada como falha quando a chamada é cancelada por
     `asyncio.wait_for` (timeout do chamador): `BaseException` inclui
     `asyncio.CancelledError`, que não herda de `Exception`.
     """
-    backend = _get_redis_backend()
     started = time.monotonic()
     try:
         healthy = await backend.health_check()
@@ -75,6 +60,26 @@ async def check_redis() -> CheckStatus:
 
     metrics.record_dependency_call("redis", success=False, duration_s=duration_s)
     raise HealthCheckError("ping sem resposta")
+
+
+def make_redis_check():
+    """Cria o check de Redis, que obtém o backend do `AppContext` ao ser chamado.
+
+    O contexto é resolvido a cada chamada, e não capturado aqui: `create_app()`
+    roda no import e registra os checks antes de o lifespan instalar o
+    `AppContext` do processo (`set_app_context`). Capturar o contexto no
+    registro deixaria o check com um contexto que o lifespan nunca fecha.
+    Também por isso nada aqui lê `env` nem cria cliente no import.
+
+    O backend é criado uma única vez por contexto (`AppContext.get_redis_backend`)
+    e reaproveitado pelos probes seguintes: recriá-lo a cada um vazaria
+    conexões do pool.
+    """
+
+    async def check_redis_do_contexto() -> CheckStatus:
+        return await check_redis(get_app_context().get_redis_backend())
+
+    return check_redis_do_contexto
 
 
 async def check_bigquery() -> CheckStatus:
@@ -298,7 +303,7 @@ def register_default_checks(
     if not env.IS_LOCAL:
         # Redis só é usado como backend de estado fora do ambiente local
         # (ver src/tools/langgraph_workflows.py).
-        registry.register("redis", check_redis, timeout_s=2.0, critical=True)
+        registry.register("redis", make_redis_check(), timeout_s=2.0, critical=True)
         registry.register("bigquery", check_bigquery, timeout_s=2.0, critical=True)
         registry.register("keycloak_jwks", check_keycloak_jwks, timeout_s=2.0)
         # Lê o veredito da sonda de background; não faz I/O, daí o timeout
