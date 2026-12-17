@@ -53,6 +53,7 @@ def _data_points(reader: InMemoryMetricReader, metric_name: str) -> list:
 def test_gravar_sem_configuracao_nao_levanta(instancia):
     instancia.record_tool_call("calculator_add", success=True, duration_s=0.01)
     instancia.record_dependency_call("redis", success=False, duration_s=0.01)
+    instancia.record_auth_rejection("expired", issuer="none")
 
     with instancia.track_active_tool_call("calculator_add"):
         pass

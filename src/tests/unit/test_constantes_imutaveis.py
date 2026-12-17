@@ -442,6 +442,10 @@ def test_resposta_da_tool_com_versao_de_fallback_serializa(tmp_path, monkeypatch
     }
 
 
+async def _chave_qualquer():
+    return "chave-sintetica"
+
+
 @pytest.mark.asyncio
 async def test_allowlist_de_azp_aceita_frozenset(monkeypatch):
     """`KEYCLOAK_TRUSTED_CLIENTS` é frozenset e chega ao verificador como está:
@@ -451,6 +455,10 @@ async def test_allowlist_de_azp_aceita_frozenset(monkeypatch):
         return AccessToken(token=token, client_id="x", scopes=[], claims={"azp": token})
 
     monkeypatch.setattr(JWTVerifier, "load_access_token", jwt_valido)
+    # A chave é buscada antes, para classificar a recusa (CHATR-497).
+    monkeypatch.setattr(
+        JWTVerifier, "_get_verification_key", lambda self, token: _chave_qualquer()
+    )
 
     def verificador(allowed_azp):
         return AzpConstrainedJWTVerifier(
