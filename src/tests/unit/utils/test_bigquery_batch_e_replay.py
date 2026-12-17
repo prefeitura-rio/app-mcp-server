@@ -53,8 +53,8 @@ _MODULOS_CARREGADOS: list = []
 def _esvaziar_buffers():
     yield
     for module in _MODULOS_CARREGADOS:
-        with module._batch_buffer_lock:
-            module._batch_buffer.clear()
+        with module._writer._buffer_lock:
+            module._writer._buffer.clear()
     _MODULOS_CARREGADOS.clear()
 
 
@@ -109,7 +109,7 @@ def _carregar_bigquery(monkeypatch, alias: str, **env_extra):
     assert spec.loader is not None
     spec.loader.exec_module(module)
     # A thread periódica é irrelevante aqui e só adiciona ruído entre testes.
-    module._flush_stop_event.set()
+    module._writer._stop_event.set()
     _MODULOS_CARREGADOS.append(module)
     return module
 
@@ -243,11 +243,11 @@ def test_sinal_de_encerramento_drena_o_buffer(monkeypatch):
     assert chamadas == []
 
     anterior_chamado = []
-    module._previous_signal_handlers[signal.SIGTERM] = lambda *_a: (
+    module._writer._previous_handlers[signal.SIGTERM] = lambda *_a: (
         anterior_chamado.append(True)
     )
 
-    module._handle_shutdown_signal(signal.SIGTERM, None)
+    module._writer._on_signal(signal.SIGTERM, None)
 
     assert len(chamadas) == 1, "o buffer não foi drenado no sinal"
     assert chamadas[0][1] == [{"i": 1}]
@@ -265,14 +265,14 @@ def test_handler_de_sinal_nao_deixa_falha_de_flush_escapar(monkeypatch):
     def _explode():
         raise RuntimeError("BigQuery fora do ar")
 
-    monkeypatch.setattr(module, "_stop_batch_flush_thread", _explode)
+    monkeypatch.setattr(module._writer, "stop", _explode)
 
     anterior_chamado = []
-    module._previous_signal_handlers[signal.SIGTERM] = lambda *_a: (
+    module._writer._previous_handlers[signal.SIGTERM] = lambda *_a: (
         anterior_chamado.append(True)
     )
 
-    module._handle_shutdown_signal(signal.SIGTERM, None)
+    module._writer._on_signal(signal.SIGTERM, None)
 
     assert anterior_chamado == [True]
 
@@ -933,7 +933,7 @@ def test_flush_de_encerramento_usa_teto_mais_curto(monkeypatch):
     )
 
     module.enqueue_bigquery_row("proj.ds.tbl", {"i": 1})
-    module._stop_batch_flush_thread()
+    module._writer.stop()
 
     assert len(recebidos) == 1
     (kwargs,) = recebidos
@@ -1073,7 +1073,7 @@ def test_encerramento_com_bigquery_fora_faz_uma_requisicao_por_tabela(
     module.enqueue_bigquery_row("proj.ds.b", {"i": 2})
     inicio = relogio.agora
 
-    module._stop_batch_flush_thread()
+    module._writer.stop()
 
     assert len(requisicoes) == 2
     assert relogio.agora - inicio == duracao
@@ -1387,13 +1387,17 @@ def test_taxa_de_agrupamento_mede_o_criterio_de_aceite(monkeypatch):
 def test_metricas_nao_penduram_quando_o_buffer_esta_travado(monkeypatch):
     """A leitura roda na event loop (`/health/detail`); não pode esperar sem teto."""
     module = _carregar_bigquery(monkeypatch, "bq_metricas_lock")
-    monkeypatch.setattr(module, "_METRICS_LOCK_TIMEOUT_SECONDS", 0.01)
+    # Pelos globais do método, e não por `src.utils.bq_writer`: o teste troca
+    # módulos em `sys.modules`, e o nome poderia resolver para outra carga.
+    monkeypatch.setitem(
+        type(module._writer).metrics.__globals__, "METRICS_LOCK_TIMEOUT_SECONDS", 0.01
+    )
 
-    module._batch_buffer_lock.acquire()
+    module._writer._buffer_lock.acquire()
     try:
         metricas = module.get_bigquery_write_metrics()
     finally:
-        module._batch_buffer_lock.release()
+        module._writer._buffer_lock.release()
 
     # `None`, e não `0`: quem lê precisa distinguir "buffer vazio" de "não deu
     # para medir" — o contrário faria concluir que não há linha parada.
@@ -1644,11 +1648,11 @@ def test_encerramento_espera_a_fila_do_pool_antes_do_flush(monkeypatch):
     )
 
     # Enquanto o job não roda, a linha não existe em lugar nenhum.
-    with module._batch_buffer_lock:
-        assert module._batch_buffer.get("proj.ds.tbl") is None
+    with module._writer._buffer_lock:
+        assert module._writer._buffer.get("proj.ds.tbl") is None
 
     liberar.set()
-    module._stop_batch_flush_thread()
+    module._writer.stop()
 
     assert futuro.done() and futuro.exception() is None
     linhas = [linha for _tabela, lote in chamadas for linha in lote]
@@ -1675,7 +1679,7 @@ def test_dreno_do_pool_respeita_o_prazo(monkeypatch):
     module._get_write_executor().submit(travar.wait)
 
     inicio = _relogio()
-    module._drenar_pool_de_escrita(0.2)
+    module._writer._drenar_pool(0.2)
     decorrido = _relogio() - inicio
 
     travar.set()
@@ -1686,9 +1690,9 @@ def test_dreno_sem_pool_criado_e_no_op(monkeypatch):
     """Encerramento antes da primeira escrita não pode custar prazo nenhum."""
     module = _carregar_bigquery(monkeypatch, "bq_dreno_sem_pool")
 
-    assert module._write_executor is None
+    assert module._writer._executor is None
     inicio = _relogio()
-    module._drenar_pool_de_escrita(5.0)
+    module._writer._drenar_pool(5.0)
     assert _relogio() - inicio < 1.0
 
 

@@ -148,7 +148,7 @@ def _carregar(monkeypatch, alias: str, **env_extra):
     sys.modules[alias] = module
     assert spec.loader is not None
     spec.loader.exec_module(module)
-    module._flush_stop_event.set()
+    module._writer._stop_event.set()
     return module
 
 
