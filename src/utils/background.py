@@ -26,6 +26,14 @@ from src.utils.log import logger
 # Referência forte enquanto a task vive. O `discard` no done-callback é o que
 # impede este conjunto de virar vazamento de memória: cada task sai daqui assim
 # que termina, com ou sem erro.
+#
+# Fica como variável de módulo, e não no `AppContext`, de propósito (CHATR-498,
+# 147c; ADR CHATR-146, "O que fica como está"): é o mesmo idiom de
+# `_pending_interceptor_tasks`, e a referência forte só cumpre o papel se
+# sobreviver a quem a criou. Pendurada num contexto, trocar o holder (o
+# lifespan, um teste) deixaria as tasks em voo sem dono e à mercê do GC — a
+# perda silenciosa que este módulo existe para evitar. O conjunto é mutado,
+# nunca reatribuído: não há `global`.
 _tarefas_vivas: Set[asyncio.Task] = set()
 
 

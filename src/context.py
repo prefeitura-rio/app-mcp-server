@@ -19,7 +19,10 @@ do health check: o acessor virou método do próprio contexto
 por closure (CHATR-151, decisão D5). O mesmo vale para o estado de prontidão
 (`get_readiness()`) e para a sonda das tabelas externas
 (`get_external_tables_probe()`), que antes eram variáveis de módulo
-(CHATR-150, decisão D4).
+(CHATR-150, decisão D4). O estado do line-up do Rock in Rio (cache de processo,
+veredito do último ciclo, configuração resolvida e a trava da carga fria, uma
+por event loop) é o `RockInRioState` de `AppContext.get_rock_in_rio()`
+(CHATR-498, 147c).
 
 O que fica de fora do contexto de propósito é o `Tracing`
 (`src/observability/tracing.py`): o `TracerProvider` do OTel é global ao
@@ -53,7 +56,8 @@ por `checks.py`, `rmi_oauth2.py` e `bigquery.py`, e qualquer dependência de
 dentro do corpo, na primeira chamada, justamente por isso — e
 `get_readiness()`/`get_external_tables_probe()` fazem o mesmo com
 `ReadinessState` e `ExternalTablesProbe` (`src/health/state.py` importa este
-módulo).
+módulo); `get_rock_in_rio()`, com `RockInRioState`
+(`src/tools/rock_in_rio/estado.py` também importa este módulo).
 """
 
 from __future__ import annotations
@@ -72,6 +76,7 @@ if TYPE_CHECKING:  # pragma: no cover - só para anotações
 
     from src.health.external_tables import ExternalTablesProbe
     from src.health.state import ReadinessState
+    from src.tools.rock_in_rio.estado import RockInRioState
     from src.utils.rmi_oauth2 import OAuth2TokenManager
 
 
@@ -116,6 +121,11 @@ class AppContext:
     #: Sonda das tabelas externas e o veredito da última rodada
     #: (`get_external_tables_probe`).
     external_tables_probe: Optional[ExternalTablesProbe] = None
+
+    #: Estado do line-up do Rock in Rio: cache de processo, veredito do último
+    #: ciclo, configuração resolvida e trava por event loop
+    #: (`get_rock_in_rio`). Não guarda recurso a fechar: `aclose()` não o toca.
+    rock_in_rio: Optional[RockInRioState] = None
 
     #: Single-flight do cache BigQuery: um `asyncio.Lock` por chave, e a
     #: contagem de quem o disputa. Os dois andam juntos — ver `_single_flight`.
@@ -180,6 +190,23 @@ class AppContext:
                 self.external_tables_probe = ExternalTablesProbe()
             return self.external_tables_probe
 
+    def get_rock_in_rio(self) -> RockInRioState:
+        """Estado do line-up do Rock in Rio deste contexto, criado na primeira chamada.
+
+        Quem escreve (o ciclo de busca, o laço de atualização) e quem lê (a
+        tool, o check de `/health/detail`) precisam da mesma instância; todos a
+        pedem ao contexto, na hora da chamada. Não faz I/O.
+
+        Pode ser chamado de threads diferentes, então a criação é serializada
+        pelo `lock`, como em `get_readiness`.
+        """
+        with self.lock:
+            if self.rock_in_rio is None:
+                from src.tools.rock_in_rio.estado import RockInRioState
+
+                self.rock_in_rio = RockInRioState()
+            return self.rock_in_rio
+
     def shutdown_read_executor(self) -> None:
         """Encerra o pool de leituras sem esperar query pendurada.
 
@@ -212,7 +239,10 @@ class AppContext:
         queda para arquivo local, em pod efêmero.
 
         Os dicionários do single-flight também não são tocados: uma chamada
-        em voo ainda os usa para liberar a própria chave.
+        em voo ainda os usa para liberar a própria chave. O estado do Rock in
+        Rio também não: é só dado em memória (cache, veredito, travas), sem
+        conexão nem thread a encerrar, e a trava de um loop fechado é
+        descartada pelo próprio estado.
         """
         try:
             self.shutdown_read_executor()

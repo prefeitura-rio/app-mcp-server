@@ -16,13 +16,27 @@ Mora num módulo próprio, e não dentro de `cache.py`, justamente por causa do
 leitor: importar `cache.py` arrastaria o scraper e o `InterceptedHTTPClient`
 para dentro do módulo de health, contra o isolamento que `src/health/checks.py`
 documenta manter no próprio docstring.
+
+Onde o estado mora (CHATR-498, 147c)
+------------------------------------
+Nada aqui é variável de módulo. O veredito, o cache de processo do line-up, a
+configuração já resolvida e a trava da carga fria formam um `RockInRioState`,
+pendurado no `AppContext` (`AppContext.get_rock_in_rio()`, decisão D1 de
+`docs/decisions/CHATR-146-estado-global.md`). As funções públicas abaixo
+resolvem o contexto **a cada chamada** (mesmo critério de D4/D5): `create_app()`
+roda no import, antes de o lifespan trocar o holder, e um contexto capturado ali
+deixaria o estado num objeto que o lifespan nunca usa.
 """
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional
+
+from src.context import get_app_context
 
 # Os dois modos de falha, separados porque a ação é oposta. Um alerta que não
 # diz qual dos dois aconteceu não diz o que fazer.
@@ -46,23 +60,81 @@ class ResultadoDoCiclo:
         return max(0.0, time.time() - self.em)
 
 
-_ultimo: Optional[ResultadoDoCiclo] = None
+@dataclass
+class RockInRioState:
+    """Estado de processo do line-up do Rock in Rio, um por `AppContext`.
+
+    Um contexto novo (o do lifespan, o de um teste) começa vazio: sem cache
+    quente, sem veredito, sem configuração memorizada.
+    """
+
+    #: Configuração numérica já resolvida (`cache._config_float`).
+    #: `getenv_or_action` cai no `.env` da raiz quando a variável não está no
+    #: ambiente, e esse caminho refaz um `Path(".env").exists()` a cada chamada
+    #: — que aconteceria várias vezes por requisição, porque `_dentro_do_teto`
+    #: consulta o teto toda vez que roda. Os valores não mudam em runtime.
+    config_cache: Dict[str, float] = field(default_factory=dict)
+
+    #: Cache de processo do line-up. Fica na frente do Redis: é o que mantém a
+    #: tool de pé quando o Redis está indisponível.
+    memoria: Optional[Dict[str, Any]] = None
+
+    #: Veredito do último ciclo de busca; `None` até um ciclo completar.
+    ultimo: Optional[ResultadoDoCiclo] = None
+
+    # Travas por event loop. `asyncio.Lock` se prende ao loop em que é usada
+    # pela primeira vez, e um único objeto de processo sobreviveria entre os
+    # loops distintos que a suíte de testes cria (e, com ele, o
+    # `RuntimeError: ... is bound to a different event loop`). Um `dict` e não
+    # um `WeakKeyDictionary`: o `Lock` guarda o loop em que disputou a vez, e
+    # um valor que referencia a própria chave nunca deixaria a entrada morrer.
+    # A limpeza é explícita, dos loops já fechados.
+    _locks: Dict[asyncio.AbstractEventLoop, asyncio.Lock] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _locks_mutex: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
+    def lock_do_loop(self) -> asyncio.Lock:
+        """Trava da carga fria do loop corrente, criada na primeira chamada.
+
+        Evita sete downloads por chamada concorrente quando o cache está frio.
+        Cada loop tem a sua: corrotinas do mesmo loop se serializam; loops
+        diferentes não compartilham trava, porque nenhuma `asyncio.Lock`
+        serializaria entre eles de qualquer forma.
+
+        O `threading.Lock` só protege o `dict` (loops em threads distintas); a
+        trava devolvida é a assíncrona.
+        """
+        loop = asyncio.get_running_loop()
+        with self._locks_mutex:
+            for antigo in [lp for lp in self._locks if lp.is_closed()]:
+                del self._locks[antigo]
+            lock = self._locks.get(loop)
+            if lock is None:
+                lock = self._locks[loop] = asyncio.Lock()
+            return lock
+
+
+def _estado() -> RockInRioState:
+    return get_app_context().get_rock_in_rio()
 
 
 def registrar_sucesso(*, atracoes: int, palcos: int) -> ResultadoDoCiclo:
-    global _ultimo
-    _ultimo = ResultadoDoCiclo(
+    resultado = ResultadoDoCiclo(
         sucesso=True, em=time.time(), atracoes=atracoes, palcos=palcos
     )
-    return _ultimo
+    _estado().ultimo = resultado
+    return resultado
 
 
 def registrar_falha(*, falha: str, detalhe: str) -> ResultadoDoCiclo:
-    global _ultimo
-    _ultimo = ResultadoDoCiclo(
+    resultado = ResultadoDoCiclo(
         sucesso=False, em=time.time(), falha=falha, detalhe=detalhe
     )
-    return _ultimo
+    _estado().ultimo = resultado
+    return resultado
 
 
 def ultimo_resultado() -> Optional[ResultadoDoCiclo]:
@@ -72,10 +144,9 @@ def ultimo_resultado() -> Optional[ResultadoDoCiclo]:
     precisa dessa distinção para devolver `SKIPPED` em vez de `DOWN` num pod
     que acabou de subir.
     """
-    return _ultimo
+    return _estado().ultimo
 
 
 def resetar() -> None:
-    """Descarta o veredito. Existe para isolamento entre testes."""
-    global _ultimo
-    _ultimo = None
+    """Descarta o veredito do contexto corrente (`resetar_cache` o chama junto)."""
+    _estado().ultimo = None

@@ -70,8 +70,9 @@ def _por_nome(spans, nome):
     return [s for s in spans if s.name == nome]
 
 
-def _semear_memoria(*, idade_s: float) -> None:
-    cache_mod._memoria = {
+def _semear_memoria(app_context, *, idade_s: float) -> None:
+    """Põe um registro com a idade dada no cache de processo do contexto."""
+    app_context.get_rock_in_rio().memoria = {
         "gerado_em_epoch": time.time() - idade_s,
         "shows": [SHOW.to_dict()],
     }
@@ -119,8 +120,8 @@ def _sem_texto_de_excecao(span, mensagem: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cache_hit_gera_um_unico_span_sem_ir_a_fonte(span_exporter):
-    _semear_memoria(idade_s=30)
+async def test_cache_hit_gera_um_unico_span_sem_ir_a_fonte(span_exporter, app_context):
+    _semear_memoria(app_context, idade_s=30)
 
     carregado = await obter_lineup()
 
@@ -183,13 +184,13 @@ async def test_busca_fria_encadeia_leitura_escrita_busca_e_parse(
 
 @pytest.mark.asyncio
 async def test_fonte_fora_do_ar_cai_para_cache_vencido_sem_marcar_a_leitura_como_erro(
-    span_exporter, monkeypatch
+    span_exporter, monkeypatch, app_context
 ):
     async def fonte_quebrada():
         raise ConnectionError("erro de rede simulado")
 
     monkeypatch.setattr(cache_mod, "buscar_lineup", fonte_quebrada)
-    _semear_memoria(idade_s=cache_mod.DEFAULT_MAX_IDADE_S - 300)
+    _semear_memoria(app_context, idade_s=cache_mod.DEFAULT_MAX_IDADE_S - 300)
 
     carregado = await obter_lineup(forcar=True)
 

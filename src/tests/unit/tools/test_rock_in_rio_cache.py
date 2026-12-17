@@ -74,8 +74,9 @@ def _instalar_fonte(monkeypatch, fonte: FonteFalsa) -> FonteFalsa:
     return fonte
 
 
-def _semear_memoria(*, idade_s: float) -> None:
-    cache_mod._memoria = {
+def _semear_memoria(app_context, *, idade_s: float) -> None:
+    """Põe um registro com a idade dada no cache de processo do contexto."""
+    app_context.get_rock_in_rio().memoria = {
         "gerado_em_epoch": time.time() - idade_s,
         "shows": [SHOW.to_dict()],
     }
@@ -95,9 +96,9 @@ async def test_primeira_chamada_busca_e_segunda_usa_o_cache(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cache_alem_do_teto_e_revalidado(monkeypatch):
+async def test_cache_alem_do_teto_e_revalidado(monkeypatch, app_context):
     fonte = _instalar_fonte(monkeypatch, FonteFalsa())
-    _semear_memoria(idade_s=cache_mod.DEFAULT_MAX_IDADE_S + 60)
+    _semear_memoria(app_context, idade_s=cache_mod.DEFAULT_MAX_IDADE_S + 60)
 
     carregado = await obter_lineup()
 
@@ -106,9 +107,9 @@ async def test_cache_alem_do_teto_e_revalidado(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_forcar_ignora_cache_fresco(monkeypatch):
+async def test_forcar_ignora_cache_fresco(monkeypatch, app_context):
     fonte = _instalar_fonte(monkeypatch, FonteFalsa())
-    _semear_memoria(idade_s=1)
+    _semear_memoria(app_context, idade_s=1)
 
     carregado = await obter_lineup(forcar=True)
 
@@ -117,10 +118,10 @@ async def test_forcar_ignora_cache_fresco(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fonte_fora_do_ar_serve_cache_dentro_do_teto(monkeypatch):
+async def test_fonte_fora_do_ar_serve_cache_dentro_do_teto(monkeypatch, app_context):
     """Queda curta do site durante o festival não pode virar erro."""
     _instalar_fonte(monkeypatch, FonteFalsa(falha=RuntimeError("site fora do ar")))
-    _semear_memoria(idade_s=cache_mod.DEFAULT_MAX_IDADE_S - 300)
+    _semear_memoria(app_context, idade_s=cache_mod.DEFAULT_MAX_IDADE_S - 300)
 
     carregado = await obter_lineup(forcar=True)
 
@@ -129,14 +130,14 @@ async def test_fonte_fora_do_ar_serve_cache_dentro_do_teto(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fonte_fora_do_ar_e_cache_vencido_levanta(monkeypatch):
+async def test_fonte_fora_do_ar_e_cache_vencido_levanta(monkeypatch, app_context):
     """A regra de negócio central: nada além do teto sai daqui.
 
     Com a fonte fora do ar e o cache já vencido, a resposta correta é falhar —
     não servir a grade antiga.
     """
     _instalar_fonte(monkeypatch, FonteFalsa(falha=RuntimeError("site fora do ar")))
-    _semear_memoria(idade_s=cache_mod.DEFAULT_MAX_IDADE_S + 1)
+    _semear_memoria(app_context, idade_s=cache_mod.DEFAULT_MAX_IDADE_S + 1)
 
     with pytest.raises(LineupIndisponivel):
         await obter_lineup()
@@ -251,7 +252,7 @@ def test_intervalo_de_refresh_padrao_e_menor_que_o_teto():
 
 
 @pytest.mark.asyncio
-async def test_fallback_serve_a_memoria_sem_ir_ao_redis(monkeypatch):
+async def test_fallback_serve_a_memoria_sem_ir_ao_redis(monkeypatch, app_context):
     """Com a fonte fora, o Redis só é consultado se a memória não servir.
 
     As duas cópias estariam igualmente dentro do teto, que é o contrato; pagar
@@ -259,7 +260,7 @@ async def test_fallback_serve_a_memoria_sem_ir_ao_redis(monkeypatch):
     é justamente o que não vale a pena na requisição em que a fonte já falhou.
     """
     fonte = _instalar_fonte(monkeypatch, FonteFalsa(falha=ConnectionError("fora")))
-    _semear_memoria(idade_s=30)
+    _semear_memoria(app_context, idade_s=30)
 
     consultas = 0
 
@@ -413,7 +414,9 @@ async def test_falha_de_rede_e_classificada_como_fonte(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_instrumentacao_nao_muda_o_fallback_para_o_cache(monkeypatch):
+async def test_instrumentacao_nao_muda_o_fallback_para_o_cache(
+    monkeypatch, app_context
+):
     """O registro do veredito não pode alterar o que o cidadão recebe.
 
     A regra de negócio continua sendo a mesma: com a fonte fora do ar e cache
@@ -421,7 +424,7 @@ async def test_instrumentacao_nao_muda_o_fallback_para_o_cache(monkeypatch):
     pergunta.
     """
     _instalar_fonte(monkeypatch, FonteFalsa(falha=ConnectionError("fora")))
-    _semear_memoria(idade_s=60)
+    _semear_memoria(app_context, idade_s=60)
 
     carregado = await obter_lineup(forcar=True)
 

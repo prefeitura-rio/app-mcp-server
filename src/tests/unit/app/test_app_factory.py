@@ -597,6 +597,55 @@ async def test_lifespan_dispara_a_sonda_do_proprio_contexto(
 
 
 @pytest.mark.asyncio
+async def test_lifespan_aquece_o_line_up_no_estado_do_proprio_contexto(
+    monkeypatch, importar_app_com_ambiente
+):
+    """CHATR-498 (147c): o line-up aquecido mora no contexto do lifespan.
+
+    O `create_app()` roda no import, sob o contexto "de processo"; o lifespan
+    instala outro. O aquecimento (e, depois, o laço de atualização) tem de
+    gravar cache e veredito no estado do contexto vigente — é dele que a tool e
+    o check de `/health/detail` leem. Aqui o `aquecer_lineup` é o real, com a
+    fonte e o Redis substituídos.
+    """
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    contexto = sys.modules["src.context"]
+    cache = sys.modules["src.tools.rock_in_rio.cache"]
+    estado_rock = sys.modules["src.tools.rock_in_rio.estado"]
+    show = sys.modules["src.tools.rock_in_rio.scraper"].Show(
+        data="2026-09-04",
+        dia_slug="04-set",
+        palco="Palco Mundo",
+        artista="FOO FIGHTERS",
+        slug="foo-fighters",
+        url="https://rockinrio.com/rio/pt-br/line-up/foo-fighters/",
+    )
+
+    async def _fonte():
+        return [show]
+
+    async def _sem_redis(*_args):
+        return None
+
+    monkeypatch.setattr(cache, "buscar_lineup", _fonte)
+    monkeypatch.setattr(cache, "_ler_redis", _sem_redis)
+    monkeypatch.setattr(cache, "_gravar_redis", _sem_redis)
+    monkeypatch.setattr(app_module, "aquecer_lineup", cache.aquecer_lineup)
+    do_processo = contexto.get_app_context()
+
+    async with lifespan(None) as estado:
+        ctx = estado["app"]
+        state = ctx.get_rock_in_rio()
+        assert [s["artista"] for s in state.memoria["shows"]] == ["FOO FIGHTERS"]
+        assert state.ultimo.sucesso is True
+        assert estado_rock.ultimo_resultado() is state.ultimo
+
+    assert ctx is not do_processo
+    assert do_processo.rock_in_rio is None
+
+
+@pytest.mark.asyncio
 async def test_lifespan_nao_dispara_a_sonda_em_execucao_local(
     monkeypatch, importar_app_com_ambiente
 ):
