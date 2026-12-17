@@ -1,4 +1,6 @@
 import json
+from types import MappingProxyType
+from typing import Mapping
 from uuid import uuid4
 
 import httpx
@@ -40,7 +42,9 @@ QUERY_SEM_ASSUNTO_MESSAGE = (
 
 # Texto por motivo do bloqueio. Motivo fora do mapa recebe o texto eleitoral, o
 # único que proíbe refazer a busca: na dúvida, o lado que não abre brecha.
-_MENSAGEM_POR_MOTIVO = {filtro.REASON_SEM_ASSUNTO: QUERY_SEM_ASSUNTO_MESSAGE}
+_MENSAGEM_POR_MOTIVO: Mapping[str, str] = MappingProxyType(
+    {filtro.REASON_SEM_ASSUNTO: QUERY_SEM_ASSUNTO_MESSAGE}
+)
 
 
 @interceptor(

@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from typing import List, Optional
 from langchain_core.tools import BaseTool
 import asyncio
@@ -13,7 +14,8 @@ logger.debug(env.MCP_SERVER_URL)
 
 
 async def get_mcp_tools(
-    include_tools: Optional[List[str]] = None, exclude_tools: Optional[List[str]] = None
+    include_tools: Optional[List[str]] = None,
+    exclude_tools: Optional[Collection[str]] = None,
 ) -> List[BaseTool]:
     """
     Inicializa o cliente MCP e busca as ferramentas disponíveis de forma assíncrona.
@@ -21,7 +23,7 @@ async def get_mcp_tools(
     Args:
         include_tools (List[str], optional): Lista de nomes de ferramentas para incluir.
                                            Se fornecida, apenas essas ferramentas serão retornadas.
-        exclude_tools (List[str], optional): Lista de nomes de ferramentas para excluir.
+        exclude_tools (Collection[str], optional): Nomes de ferramentas para excluir.
                                            Se fornecida, todas as ferramentas exceto essas serão retornadas.
 
     Returns:

@@ -10,6 +10,8 @@ os consumidores existentes.
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from fastmcp.server.auth import AccessToken, TokenVerifier
 
 from src.middleware.keycloak_verifier import AzpConstrainedJWTVerifier
@@ -24,7 +26,7 @@ class HybridTokenVerifier(TokenVerifier):
         static_tokens: list[str],
         jwks_uri: str | None = None,
         issuer: str | None = None,
-        allowed_azp: list[str] | None = None,
+        allowed_azp: Collection[str] | None = None,
     ) -> None:
         super().__init__()
         self._static_tokens: set[str] = set(static_tokens)

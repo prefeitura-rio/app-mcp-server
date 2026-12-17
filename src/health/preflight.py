@@ -26,7 +26,8 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from types import MappingProxyType
+from typing import List, Mapping, Optional, Tuple
 
 from src.config import gemini_search, google_auth
 from src.utils.infisical import getenv_or_action
@@ -76,13 +77,15 @@ REQUIRED_ENV_VARS: tuple[str, ...] = (
 # Obrigatórias conforme `GOOGLE_AUTH_MODE` (INFRAVPIA-927). Em env.py elas têm
 # default, então ficam fora da lista acima e do teste de sincronia. No modo
 # `adc` as chaves não são exigidas nem validadas, mesmo se preenchidas.
-REQUIRED_ENV_VARS_BY_AUTH_MODE: dict[str, tuple[str, ...]] = {
-    google_auth.MODE_KEY: (
-        "GCP_SERVICE_ACCOUNT_CREDENTIALS",
-        "WORKFLOWS_GCP_SERVICE_ACCOUNT",
-    ),
-    google_auth.MODE_ADC: ("BIGQUERY_PROJECT_ID",),
-}
+REQUIRED_ENV_VARS_BY_AUTH_MODE: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        google_auth.MODE_KEY: (
+            "GCP_SERVICE_ACCOUNT_CREDENTIALS",
+            "WORKFLOWS_GCP_SERVICE_ACCOUNT",
+        ),
+        google_auth.MODE_ADC: ("BIGQUERY_PROJECT_ID",),
+    }
+)
 
 # Arquivos lidos por src/tools/multi_step_service/workflows/poda_de_arvore.
 REQUIRED_DATA_FILES: tuple[str, ...] = ("bairros.json", "logradouros.json")

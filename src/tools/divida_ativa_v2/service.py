@@ -13,7 +13,8 @@ Diferenças em relação à v1 (`src/tools/divida_ativa.py`):
   contrato JSON da v1.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from pydantic import ValidationError
 
@@ -44,7 +45,11 @@ ENDPOINT_REGULARIZACAO = "v2/guiapagamento/emitir/regularizacao"
 CONSUMIDOR_A_VISTA = "emitir-guia-vista"
 CONSUMIDOR_REGULARIZACAO = "emitir-guia-regularizacao"
 
-SOURCE_V2 = {"source": "mcp", "tool": "divida_ativa_v2"}
+# Congelada (CHATR-153) e sempre espalhada (`{**SOURCE_V2, ...}`) antes de ir ao
+# interceptor: o `MappingProxyType` cru não sobrevive ao `json.dumps` do report.
+SOURCE_V2: Mapping[str, str] = MappingProxyType(
+    {"source": "mcp", "tool": "divida_ativa_v2"}
+)
 
 MENSAGEM_SELECAO_VAZIA = (
     "Nenhum item válido selecionado. Verifique se 'itens_informados'/"

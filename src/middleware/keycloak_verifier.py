@@ -13,6 +13,8 @@ via JWKS é obrigatória e feita de verdade pelo `JWTVerifier` nativo.
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from fastmcp.server.auth import AccessToken, JWTVerifier
 
 
@@ -24,9 +26,9 @@ class AzpConstrainedJWTVerifier(JWTVerifier):
     via log de warning no startup do servidor — ver `src/app.py`).
     """
 
-    def __init__(self, *, allowed_azp: list[str] | None = None, **kwargs) -> None:
+    def __init__(self, *, allowed_azp: Collection[str] | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
-        self.allowed_azp: list[str] = allowed_azp or []
+        self.allowed_azp: Collection[str] = allowed_azp or ()
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         access_token = await super().load_access_token(token)

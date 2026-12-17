@@ -43,7 +43,8 @@ ms), `1790000000` (epoch em s) e `12345678` (inscrição) atravessam intactos.
 
 import re
 from functools import lru_cache
-from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, FrozenSet, Mapping, Optional, Set, Tuple
 
 from src.utils.texto import normalizar, sem_acento
 
@@ -746,16 +747,18 @@ def redigir_estrutura(obj: Any, *, marcador: str = MARCADOR_GENERICO) -> Any:
 # Os marcadores são curtos, em português e sem dígito nem gatilho, para o
 # modelo de busca entender o que havia ali e para a função ser idempotente.
 
-MARCADORES_QUERY: Dict[str, str] = {
-    "email": "[e-mail]",
-    "cpf": "[cpf]",
-    "cep": "[cep]",
-    "telefone": "[telefone]",
-    "placa": "[placa]",
-    "endereco": "[endereço]",
-    "data_nascimento": "[data]",
-    "nome": "[nome]",
-}
+MARCADORES_QUERY: Mapping[str, str] = MappingProxyType(
+    {
+        "email": "[e-mail]",
+        "cpf": "[cpf]",
+        "cep": "[cep]",
+        "telefone": "[telefone]",
+        "placa": "[placa]",
+        "endereco": "[endereço]",
+        "data_nascimento": "[data]",
+        "nome": "[nome]",
+    }
+)
 
 # CEP: com hífen (`22290-140`, `22.290-140`) em qualquer lugar; sem hífen, só
 # ao lado da palavra "CEP" -- oito dígitos soltos podem ser inscrição.
