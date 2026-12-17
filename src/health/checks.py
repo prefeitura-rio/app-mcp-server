@@ -22,6 +22,7 @@ from src.health import preflight
 from src.health.models import CheckStatus, HealthCheckError
 from src.health.registry import HealthRegistry, health_registry
 from src.observability import metrics
+from src.utils.executor import run_in_executor_with_context
 from src.utils.log import logger
 
 if TYPE_CHECKING:  # pragma: no cover - só para anotações
@@ -107,7 +108,7 @@ async def check_bigquery() -> CheckStatus:
     # o event loop. Um `wait_for` que estoure cancela a espera, não a thread —
     # aceitável, já que o próprio cliente tem timeout interno.
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, _probe)
+    await run_in_executor_with_context(loop, None, _probe)
     return CheckStatus.UP
 
 
@@ -150,7 +151,7 @@ async def check_gcp_adc() -> CheckStatus:
     um, já que a descoberta pode ir ao metadata server.
     """
     loop = asyncio.get_running_loop()
-    if await loop.run_in_executor(None, preflight.check_google_adc):
+    if await run_in_executor_with_context(loop, None, preflight.check_google_adc):
         raise HealthCheckError("credenciais ADC não encontradas")
     return CheckStatus.UP
 

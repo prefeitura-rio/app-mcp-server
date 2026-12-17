@@ -6,6 +6,7 @@ from google import genai
 from google.genai import types
 
 from src.config import env
+from src.utils.executor import run_in_executor_with_context
 
 
 class GeminiClient:
@@ -48,7 +49,8 @@ class GeminiClient:
     async def generate_embedding(self, chunks: List[str]) -> List:
         try:
             loop = asyncio.get_running_loop()
-            response = await loop.run_in_executor(
+            response = await run_in_executor_with_context(
+                loop,
                 None,
                 lambda: self.client.models.embed_content(
                     model="text-embedding-004",

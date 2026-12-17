@@ -32,7 +32,8 @@ import src.config.env as env
 from datetime import datetime, date, time
 import pytz
 from src.context import get_app_context
-from src.observability.tracing import get_tracer, run_in_executor_with_context
+from src.observability.tracing import get_tracer
+from src.utils.executor import run_in_executor_with_context
 from src.utils.log import logger
 from src.utils.error_interceptor import interceptor
 from src.utils.json_utils import CustomJSONEncoder
@@ -2759,7 +2760,9 @@ def formatar_duracao(segundos) -> str:
 async def get_dlq_depth_async() -> dict:
     """`get_dlq_depth` fora da event loop — o cliente Redis aqui é síncrono."""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_get_write_executor(), get_dlq_depth)
+    return await run_in_executor_with_context(
+        loop, _get_write_executor(), get_dlq_depth
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3129,7 +3132,8 @@ async def inspecionar_poison_async(
 ) -> dict:
     """`inspecionar_poison` fora da event loop — o cliente Redis é síncrono."""
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(
+    return await run_in_executor_with_context(
+        loop,
         _get_write_executor(),
         functools.partial(
             inspecionar_poison,
@@ -3161,7 +3165,9 @@ async def expirar_arquivos_dlq_async() -> None:
     """
     try:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(_get_write_executor(), _expirar_arquivos_dlq)
+        await run_in_executor_with_context(
+            loop, _get_write_executor(), _expirar_arquivos_dlq
+        )
     except Exception:
         logger.exception("Falha ao expirar arquivos da DLQ no startup")
 
@@ -3200,8 +3206,8 @@ async def drain_bigquery_dlq_loop() -> None:
         try:
             await asyncio.sleep(espera)
             espera = intervalo
-            resumo = await loop.run_in_executor(
-                _get_write_executor(), replay_bigquery_dlq
+            resumo = await run_in_executor_with_context(
+                loop, _get_write_executor(), replay_bigquery_dlq
             )
             if resumo["itens"] or resumo["poison"]:
                 logger.info(
