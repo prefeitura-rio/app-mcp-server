@@ -1,9 +1,9 @@
 # Decisão: eliminar estado global e introduzir contexto de aplicação e de request
 
 - **Jira**: [CHATR-146](https://iplanrio-pcrj.atlassian.net/browse/CHATR-146)
-- **Status**: Decidido, implementação pendente
+- **Status**: Entregue (2026-12-17). O que ficou de fora tem card próprio: CHATR-499, CHATR-500, CHATR-501 — ver [Fechamento](#fechamento-2026-12-17)
 - **Data**: 2026-08-21
-- **Sub-tasks**: CHATR-147, CHATR-148, CHATR-149, CHATR-150, CHATR-151, CHATR-152, CHATR-153
+- **Sub-tasks**: CHATR-147, CHATR-148, CHATR-150, CHATR-151, CHATR-152, CHATR-153 e CHATR-498 (globais surgidos depois do levantamento e o 148b). CHATR-149 foi cancelada, superseded por CHATR-154 (C6)
 - **Relacionados**: [CHATR-105](CHATR-105-debitos-tecnicos.md) (débitos técnicos — registrou `mcp = create_app()` no import como follow-up), [CHATR-119](health-checks-e-preflight.md) (health checks e preflight — origem de `REQUIRED_ENV_VARS`), CHATR-125 (single-flight do cache BigQuery — origem de `_inflight_locks`)
 - **Escopo**: levantamento de `src/` inteiro (exceto testes) e registro das sete direções de correção.
 
@@ -72,7 +72,7 @@ Regexes compilados, `frozenset`s, tuplas e sentinelas (`_CPF_PATTERN`, `RETRYABL
 
 Três sintomas já versionados, todos consequência direta do padrão:
 
-1. **Três `reset_*()` de produção que só servem aos testes** — `checks.reset_redis_backend()`, `external_tables.reset_state()`, `preflight.reset_gcp_credentials_cache()`.
+1. **Três `reset_*()` de produção que só servem aos testes** — `checks.reset_redis_backend()`, `external_tables.reset_state()`, `preflight.reset_gcp_credentials_cache()`. *(Os três saíram: D1, D4 e D6. Restam dois fora deste épico, ver [Fechamento](#fechamento-2026-12-17).)*
 2. **Testes manipulando privados de módulo** — `module._async_redis_client = None`, `module._sync_redis_client = None`, `get_bigquery_client.cache_clear()`, e ~30 `monkeypatch.setattr(module, "get_bigquery_client", ...)` distribuídos por 10 arquivos.
 3. **Dois `__getattr__` PEP 562** ([src/__init__.py:25](../../src/__init__.py#L25), [core/__init__.py:74](../../src/tools/multi_step_service/core/__init__.py#L74)) escritos para contornar ciclos de import e inicialização ansiosa, cada um com docstring longa explicando o ciclo que desarma.
 
@@ -99,6 +99,8 @@ class AppContext:
 **Ganho lateral:** `_shutdown_read_executor()` já existe, mas depende de alguém lembrar de chamá-lo. Num lifespan passa a ser o caminho normal de saída.
 
 > **Corrigido (C1).** A redação original incluía `_stop_batch_flush_thread()` nesta frase e os globais do caminho de escrita na tabela acima. Está errado: o teardown do lifespan não roda em SIGTERM, e o caminho de escrita já tem encerramento determinístico por outro mecanismo. `_batch_buffer`, `_flush_thread`, `_flush_stop_event`, `_write_executor` e os signal handlers **saem do escopo do D1**.
+
+**Entregue (CHATR-147: 147a no #267, 147b no #272).** O `AppContext` ([context.py](../../src/context.py)) guarda `read_executor`, `redis_async`, `redis_sync`, `token_manager`, `redis_backend`, o single-flight (`inflight_locks`/`inflight_refs`) e `started_at`. Os acessores mantiveram nome e assinatura e só trocaram o corpo, e saíram os `global` correspondentes e o `reset_redis_backend()`. O lifespan instala o contexto antes da primeira sondagem e, no `finally`, chama `aclose()`, que fecha o pool de leituras, o Redis async do cache e o backend do health check. O Redis síncrono da DLQ fica aberto de propósito, porque o caminho de escrita sobrevive ao lifespan (C1). No 147b, os testes passaram a injetar recursos pela fixture `app_context` em vez de `monkeypatch` nos acessores. Desvio do texto acima: o contexto não recebe o cliente do BigQuery, que segue em `get_bigquery_client()` com `@lru_cache` (categoria B), e os campos são preguiçosos (`Optional`), criados na primeira chamada.
 
 **Globais surgidos depois do levantamento — entregue (CHATR-498, 147c).** O inventário da categoria A não alcançou o Rock in Rio nem o `background.py`. Dos dois, só o primeiro saiu do escopo de módulo.
 
@@ -140,7 +142,7 @@ class AppContext:
 
 ### D3 — `Settings` validado no lugar das 81 constantes de env (CHATR-149) — **superseded**
 
-> **Corrigido (C6).** Esta decisão foi re-planejada com muito mais profundidade em [CHATR-154](CHATR-154-config-pydantic-settings.md), que tem ADR próprio, 8 sub-tasks e um destino registrado para cada uma das 89 variáveis do serviço. **CHATR-149 é fechada como superseded** e o épico passa a ter seis sub-tasks. O texto abaixo fica como registro do diagnóstico que originou o CHATR-154.
+> **Corrigido (C6).** Esta decisão foi re-planejada com muito mais profundidade em [CHATR-154](https://iplanrio-pcrj.atlassian.net/browse/CHATR-154), cuja decisão está registrada no próprio card (o ADR `CHATR-154-config-pydantic-settings.md` ainda não foi escrito), com 8 sub-tasks e um destino registrado para cada uma das 89 variáveis do serviço. **CHATR-149 é fechada como superseded** e o épico passa a ter seis sub-tasks. O texto abaixo fica como registro do diagnóstico que originou o CHATR-154.
 
 Mudança de maior impacto e de maior raio. Não é cosmética — resolve três coisas de uma vez:
 
@@ -165,7 +167,7 @@ Para [state.py](../../src/health/state.py), [external_tables.py](../../src/healt
 
 O bug do uptime foi corrigido: `uptime_seconds()` lê o `started_at` do `AppContext`, e o lifespan cria um contexto novo na entrada, então a medida parte do start efetivo do servidor, não do import. Sem lifespan (`mcp.run()` local, scripts, testes) parte da criação do contexto de processo por `get_app_context()`. Efeito colateral aceito: o contexto do lifespan nasce **não pronto** e só vira pronto no `set_ready(True)` dele (depois da sondagem inicial), em vez de herdar o `True` que o `create_app()` dá no import; como a uvicorn só abre o socket depois do startup do lifespan, nenhuma probe enxerga a diferença.
 
-`src/observability/metrics.py` segue o mesmo padrão de variáveis de módulo com `global` e ficou fora deste PR (um ajuste por PR).
+`src/observability/metrics.py` segue o mesmo padrão de variáveis de módulo com `global` e ficou fora deste PR (um ajuste por PR). Tem card próprio: [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501).
 
 ### D5 — health checks por closure (CHATR-151)
 
@@ -181,6 +183,12 @@ health_registry.register("redis", lambda: check_redis(ctx.redis_backend))
 
 `_gcp_credentials_verdict`, `_env_cache` e `_tools_description_cache` são memoização pura: mesma entrada, mesma saída. `@lru_cache` expressa isso melhor, é thread-safe e já traz `.cache_clear()` para os testes. O padrão já existe no repositório em `get_bigquery_client()`; é uniformizar.
 
+**Entregue (#266).** Os nomes abaixo são os atuais. `_env_cache` e `_tools_description_cache` deixaram de existir.
+
+- [preflight.py](../../src/health/preflight.py): `_gcp_credentials_verdict(raw)` com `@lru_cache`, que memoiza por valor da chave. `reset_gcp_credentials_cache()` saiu, e os testes usam `.cache_clear()`.
+- [infisical.py](../../src/utils/infisical.py): `_read_dotenv()` com `@lru_cache`. O `.env` ausente não é memoizado, para que um arquivo criado depois ainda seja lido.
+- [core/\_\_init\_\_.py](../../src/tools/multi_step_service/core/__init__.py): `_get_workflow_descriptions()` com `@lru_cache`, atrás do mesmo `__getattr__` PEP 562.
+
 ### D7 — congelar constantes e desduplicar (CHATR-153)
 
 `tuple`/`frozenset`/`MappingProxyType` para o que é constante. O item que também corrige risco real de bug é `ALLOWED_NEIGHBORHOODS_PONTOS_APOIO`: hoje é o mesmo literal em dois arquivos, e a divergência (quando alguém editar só um) seria silenciosa — a tool e o workflow passariam a aceitar listas de bairros diferentes.
@@ -192,6 +200,8 @@ Dois desvios do escopo original, ambos deliberados:
 - **`PAIR_RESOLUTIONS_` ficou de fora** — ver C5.
 - **`DISTRICTS_DATA` e `FEATURES_CONFIG` ficaram de fora.** A fase 7 do CHATR-154 (CHATR-161) dissolve `settings.py` inteiro; congelá-los agora só geraria conflito. `FEATURES_CONFIG`, aliás, é uma das decisões em aberto daquele ADR (tem uso real ou é resíduo do template?).
 
+**Sobras, entregues no #265.** Também ficaram congelados `_MENSAGENS`, `APP_OFICIAL` (a resposta devolve `dict(APP_OFICIAL)`), `FRASE_POR_CONTEXTO`, `_MENSAGEM_POR_MOTIVO`, `MARCADORES_QUERY`, `REQUIRED_ENV_VARS_BY_AUTH_MODE` e `SOURCE_V2` (`MappingProxyType`), além de `KEYCLOAK_TRUSTED_CLIENTS` e `EXCLUDED_TOOLS` (`frozenset`). O `ERROR_SOURCE` do IPTU **segue `dict`**: o encoder do error interceptor serializaria um `MappingProxyType` como a string `"mappingproxy"`, sem erro. Ensinar o interceptor a aceitar `Mapping` e congelar o que sobrou (`ERROR_SOURCE`, `API_STATUS_TRANSITORIOS`/`API_STATUS_ALERTA`, `VERSION_PLACEHOLDER`) ficou para [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500).
+
 Correção de passagem, na mesma linha do problema que o D7 ataca: `_SENSITIVE_QUERY_RE` era compilado a partir de `'|'.join(SENSITIVE_KEYS)` sobre um `set`, cuja ordem de iteração de strings varia entre processos (hash randomization) — o padrão compilado mudava a cada boot. O resultado da redação é o mesmo, mas o `sorted()` torna o comportamento reproduzível entre um pod e outro.
 
 ## O que fica como está
@@ -199,6 +209,10 @@ Correção de passagem, na mesma linha do problema que o D7 ataca: `_SENSITIVE_Q
 Decisão explícita, para não ser reaberta a cada leitura do código:
 
 **`_pending_interceptor_tasks`** ([error_interceptor.py:447](../../src/utils/error_interceptor.py#L447)) permanece. Um `set` de módulo guardando referência forte a tasks fire-and-forget é o idiom recomendado para o problema conhecido do asyncio — a event loop só guarda referência fraca, e sem isso o GC pode coletar a task no meio da execução. Movê-lo para o `AppContext` é aceitável se o resto for junto, mas não é dívida por si só. O mesmo vale para `_tarefas_vivas` de [background.py](../../src/utils/background.py#L37), o outro conjunto desse tipo (decisão do 147c, em D1).
+
+**`_redacao_instalada`** ([log.py](../../src/utils/log.py)) permanece. É a idempotência da barreira de redação de PII sobre o `logger` do loguru, que é global ao processo. A flag precisa ter o mesmo escopo do objeto que protege. Num `AppContext`, cada contexto novo (o do lifespan, o de um teste) acharia a barreira "não instalada" e daria `logger.remove()` nos sinks de pé.
+
+**`_google_adc_verdict`** ([preflight.py](../../src/health/preflight.py)) permanece, por ora. Memoiza para toda a vida do processo a descoberta de credencial do `google.auth.default()`, que pode ir ao metadata server. É o mesmo caso do D6, mas sem argumento: um `@lru_cache` numa função sem parâmetro esconderia o estado sem eliminá-lo, e o retorno antecipado fora do modo ADC não pode ser memoizado. Se o preflight for mexido, vira `@lru_cache` com o modo como argumento.
 
 **`mcp = create_app()`** ([app.py:675](../../src/app.py#L675)) permanece como símbolo global: `uvicorn`/`fastmcp` precisam de algo importável. CHATR-105 já havia registrado isso como follow-up. O que dá para melhorar não é o símbolo, são os efeitos colaterais dentro do factory — `setup_tracing()` e `set_ready(True)` acontecendo em tempo de import é o que obriga `test_main.py` a stubar o módulo inteiro.
 
@@ -212,7 +226,8 @@ Decisão explícita, para não ser reaberta a cada leitura do código:
 | 4 | CHATR-151 (D5) | Health checks por closure | 3 |
 | 5 | CHATR-150 (D4) | Módulos-com-estado viram instâncias | 3 |
 | 6 | CHATR-148 (D2) | `ContextVar` de request | 3 |
-| — | CHATR-149 (D3) | Superseded → [CHATR-154](CHATR-154-config-pydantic-settings.md) | — |
+| — | CHATR-149 (D3) | Superseded → [CHATR-154](https://iplanrio-pcrj.atlassian.net/browse/CHATR-154) | — |
+| 7 | CHATR-498 | 147c (globais novos), wrapper `IS_LOCAL` e 148b (corte do repasse de `user_id`) | 3, 6 |
 
 Cada PR deixa a suíte verde por si só. 1 e 2 podem sair em paralelo; 4, 5 e 6 também, depois do 3.
 
@@ -240,7 +255,7 @@ Cinco pontos do levantamento original não sobreviveram ao contato com o código
 
 O D1 justificava-se dizendo que `_stop_batch_flush_thread()` "passa a ser o caminho normal de saída" num lifespan. Não passa: [app.py:203-215](../../src/app.py#L203-L215) documenta que **o teardown do lifespan NÃO roda em SIGTERM** — a uvicorn restaura o handler original e faz `signal.raise_signal()` ao sair de `serve()`, matando o processo antes do desenrolar. Por isso `bigquery.py` instala o **próprio** handler ([bigquery.py:401-425](../../src/utils/bigquery.py#L401-L425)), deliberadamente, para ser o "handler anterior" que a uvicorn re-levanta.
 
-Todo o caminho de escrita do BigQuery sai do escopo do D1. Já tem encerramento determinístico, por um caminho que o lifespan não alcança.
+Todo o caminho de escrita do BigQuery sai do escopo do D1. Já tem encerramento determinístico, por um caminho que o lifespan não alcança. O redesenho, se vier, tem card próprio: [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499).
 
 ### C2 — o inventário da categoria A está incompleto e com linhas defasadas
 
@@ -269,3 +284,18 @@ O critério "`user_id` deixa de ser parâmetro obrigatório nas assinaturas" nã
 ### C6 — D3 vira CHATR-154
 
 Ver a nota na própria seção D3.
+
+---
+
+## Fechamento (2026-12-17)
+
+Todas as decisões estão entregues: D1 (#267, #272, #274), D2 (#270, #271, #273), D4 (#269), D5 (#268), D6 (#266) e D7 (#165, #265). A D3 foi para o CHATR-154. Um `git grep -nP "^\s*global "` em `src/` (fora dos testes) mostra o que sobrou, cada item com dono:
+
+| O que sobra | Onde | Destino |
+|---|---|---|
+| `_app_context` | [context.py](../../src/context.py) | O próprio holder ("Como o `AppContext` chega aos call sites") |
+| Caminho de escrita do BigQuery (`_write_executor`, `_flush_thread`, signal handlers) e `reset_bigquery_write_metrics()` | [bigquery.py](../../src/utils/bigquery.py) | [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499) (C1) |
+| `_metrics_enabled`, `_setup_attempted`, instrumentos e `reset_for_tests()` | [metrics.py](../../src/observability/metrics.py) | [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501) (molde do `Tracing`, D4) |
+| `ERROR_SOURCE`, `API_STATUS_*`, `VERSION_PLACEHOLDER` (constantes mutáveis, sem `global`) | IPTU, `tool_versioning.py` | [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500) (D7) |
+| `_redacao_instalada`, `_google_adc_verdict` | `log.py`, `preflight.py` | Aceitos, ver "O que fica como está" |
+| Grupo 4 do 148b (`self.user_id` dos `api_service`) | workflows | Opcional, ver D2 |
