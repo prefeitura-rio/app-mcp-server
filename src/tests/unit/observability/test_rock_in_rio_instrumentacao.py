@@ -14,6 +14,7 @@ coisas precisam ficar visíveis e continuar visíveis:
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -59,8 +60,15 @@ def spans(monkeypatch, provider):
 
 @pytest.fixture(autouse=True)
 def _isolar(monkeypatch):
+    """Cache limpo e um `Metrics` desabilitado no lugar da instância do processo.
+
+    O ciclo de busca grava `mcp.dependency.*` pelos helpers do módulo, que
+    resolvem `get_metrics()` a cada chamada: trocar essa função isola o teste de
+    qualquer `setup_metrics()` que outro teste tenha feito no processo.
+    """
     resetar_cache()
-    metrics.reset_for_tests()
+    desabilitada = metrics.Metrics()
+    monkeypatch.setattr(metrics, "get_metrics", lambda: desabilitada)
 
     async def _sem_redis(*args, **kwargs):
         return None
@@ -69,7 +77,6 @@ def _isolar(monkeypatch):
     monkeypatch.setattr(cache_mod, "_gravar_redis", _sem_redis)
     yield
     resetar_cache()
-    metrics.reset_for_tests()
 
 
 def _fonte(monkeypatch, *, falha=None):
@@ -135,7 +142,8 @@ async def test_falha_alimenta_o_contador_de_erros_de_dependencia(monkeypatch, sp
     perguntar "quantas vezes isso caiu na última hora".
     """
     reader = InMemoryMetricReader()
-    metrics.configure_for_test(reader)
+    ativa = metrics.Metrics(provider=MeterProvider(metric_readers=[reader]))
+    monkeypatch.setattr(metrics, "get_metrics", lambda: ativa)
     _fonte(monkeypatch, falha=LineupInvalido("o site mudou"))
 
     with pytest.raises(LineupIndisponivel):

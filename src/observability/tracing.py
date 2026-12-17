@@ -32,7 +32,7 @@ from opentelemetry.trace import Status, StatusCode
 
 import src.config.env as env
 from src.middleware.request_context import get_user_id
-from src.observability import metrics
+from src.observability.metrics import Metrics
 from src.utils.log import logger
 
 # Nome do tracer usado em toda a aplicação para spans de tool call.
@@ -326,13 +326,15 @@ class ToolCallTracingMiddleware(Middleware):
     Se nem tracing nem métricas estiverem habilitados, este middleware é um
     passthrough sem overhead relevante.
 
-    Recebe a instância de `Tracing` no construtor: o que decide abrir ou não o
-    span é o `enabled` dela, lido a cada chamada.
+    Recebe as instâncias de `Tracing` e de `Metrics` no construtor: o que decide
+    abrir ou não o span é o `enabled` do `Tracing`, e o que decide gravar
+    métricas é o do `Metrics`, ambos lidos a cada chamada.
     """
 
-    def __init__(self, tracing: Tracing) -> None:
+    def __init__(self, tracing: Tracing, metrics: Metrics) -> None:
         super().__init__()
         self._tracing = tracing
+        self._metrics = metrics
 
     async def on_call_tool(
         self,
@@ -340,7 +342,7 @@ class ToolCallTracingMiddleware(Middleware):
         call_next: CallNext[CallToolRequestParams, Any],
     ) -> Any:
         tracing_enabled = self._tracing.enabled
-        if not tracing_enabled and not metrics.is_metrics_enabled():
+        if not tracing_enabled and not self._metrics.enabled:
             return await call_next(context)
 
         tool_name = context.message.name
@@ -358,7 +360,7 @@ class ToolCallTracingMiddleware(Middleware):
             else nullcontext()
         )
 
-        with metrics.track_active_tool_call(tool_name), span_context as span:
+        with self._metrics.track_active_tool_call(tool_name), span_context as span:
             if span is not None:
                 span.set_attribute("mcp.tool.name", tool_name)
                 span.set_attribute("mcp.tool.user_id", get_user_id())
@@ -368,7 +370,7 @@ class ToolCallTracingMiddleware(Middleware):
                 if span is not None:
                     span.set_attribute("mcp.tool.success", True)
                     span.set_status(Status(StatusCode.OK))
-                metrics.record_tool_call(
+                self._metrics.record_tool_call(
                     tool_name, success=True, duration_s=time.monotonic() - started
                 )
                 return result
@@ -376,7 +378,7 @@ class ToolCallTracingMiddleware(Middleware):
                 if span is not None:
                     span.set_attribute("mcp.tool.success", False)
                     mark_span_error(span, e)
-                metrics.record_tool_call(
+                self._metrics.record_tool_call(
                     tool_name, success=False, duration_s=time.monotonic() - started
                 )
                 raise
