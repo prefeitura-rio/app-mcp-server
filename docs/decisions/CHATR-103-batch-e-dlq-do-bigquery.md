@@ -37,7 +37,7 @@ O teto de tempo por chamada fecha o outro lado do mesmo risco: sem ele, `insert_
 
 Pelo mesmo motivo, o lock do buffer é adquirido com prazo (`BUFFER_LOCK_TIMEOUT_SECONDS`), nunca indefinidamente: o flush final roda na thread principal, dentro do handler de sinal, e um `acquire()` sem teto ali converteria contenção momentânea em pod que não termina.
 
-> **Revisada pela D22 (CHATR-499).** Duas frases desta decisão deixaram de valer. A primeira é "uma tentativa que falha cai direto na DLQ": `max_retries=1` só limitava o nosso laço, e o retry padrão da lib do BigQuery repetia a requisição por até 10 min. Com o BigQuery fora, o handler ficava preso até o SIGKILL, com a DLQ vazia (P1 da D22). A segunda é "o teto de tempo por chamada fecha o outro lado do mesmo risco": o `timeout` do `insert_rows_json` vale por requisição, não no total. A correção (#279) desliga o retry da lib no flush de encerramento (`requisicao_unica=True`) e o limita ao mesmo `timeout` na operação normal. O prazo também deixou de ser por tabela: `BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS` vale para o flush final inteiro (D22, etapa 4).
+> **Revisada pela D22 (CHATR-499).** Duas frases desta decisão deixaram de valer. A primeira é "uma tentativa que falha cai direto na DLQ": `max_retries=1` só limitava o nosso laço, e o retry padrão da lib do BigQuery repetia a requisição por até 10 min. Com o BigQuery fora, o handler ficava preso até o SIGKILL, com a DLQ vazia (P1 da D22). A segunda é "o teto de tempo por chamada fecha o outro lado do mesmo risco": o `timeout` do `insert_rows_json` vale por operação de socket (conectar, cada leitura), não no total. A correção (#279) desliga o retry da lib no flush de encerramento (`requisicao_unica=True`) e o limita ao mesmo `timeout` na operação normal. O prazo também deixou de ser por tabela: `BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS` vale para o flush final inteiro (D22, etapa 4).
 
 ### D3 — Reprocessamento automático **e** manual
 
@@ -377,7 +377,7 @@ A D2 e a D17 prometiam que o SIGTERM não levaria linha. Quatro situações, ach
 
 | # | No SIGTERM | O que acontecia | Causa |
 |---|---|---|---|
-| P1 | BigQuery fora do ar | Processo preso até o SIGKILL, buffer perdido, DLQ vazia | O `timeout` do `insert_rows_json` vale por **requisição**, e o retry padrão da lib repete a requisição por até 10 min. O `max_retries=1` da D2 só limitava o nosso laço |
+| P1 | BigQuery fora do ar | Processo preso até o SIGKILL, buffer perdido, DLQ vazia | O `timeout` do `insert_rows_json` vale por **operação de socket**, não pela requisição inteira, e o retry padrão da lib repete a requisição por até 10 min. O `max_retries=1` da D2 só limitava o nosso laço |
 | P2 | Flush periódico no meio do insert | Linha sem confirmação e fora da DLQ | O lote sai do buffer antes do insert, e o encerramento não esperava a `bq-batch-flusher` |
 | P3 | Insert no pool passa dos 3 s do dreno | O lote inteiro sem confirmação e fora da DLQ | Passado o prazo, ninguém sabia quais linhas estavam em voo |
 | P4 | Job ainda na fila do pool depois dos 3 s | Cancelado, com um warning | `cancel_futures=True` (D17) |
@@ -388,7 +388,9 @@ P1 também valia para a operação normal: com o BigQuery fora, cada tentativa p
 
 - tirar as linhas do buffer e registrar o lote em voo acontece sob o mesmo lock;
 - a escrita direta (alerta do COR alto ou crítico e `cor_alerts_queue`, D11) também entra no registro;
-- cada job `save_*` é assumido, de forma atômica, por um worker ou pelo encerramento, nunca pelos dois;
+- cada job `save_*` é assumido, de forma atômica, por um worker ou pelo encerramento, e só sai do registro quando a linha chega ao buffer ou ao registro em voo. Se o worker que o assumiu não entregar a linha em 1 s, o encerramento executa o job de novo: duplicata, nunca perda;
+- a falha de insert grava a DLQ pelo registro em voo, e não dentro do insert: se o encerramento já levou o lote à DLQ enquanto o insert corria, ele não vai de novo;
+- a DLQ que não grava em lugar nenhum (Redis e arquivo falharam) levanta: o lote fica no registro, e o resumo do encerramento conta as linhas como perdidas, em `critical`, em vez de dizer que estão na DLQ;
 - replay, profundidade e expiração usam o pool, mas não entram no registro: não carregam linha nova, e o item segue na DLQ até o BigQuery confirmar (D4).
 
 **As cinco etapas de `BigQueryWriter.stop()`.** Cada uma é isolada: exceção em uma, inclusive de log, não impede as seguintes.
@@ -397,9 +399,9 @@ P1 também valia para a operação normal: com o BigQuery fora, cada tentativa p
 |---|---|---|
 | 1. Modo de encerramento | A escrita nova vai só ao buffer, sem rede. O backoff entre tentativas é interrompido: a thread desiste e manda o lote à DLQ (no replay, o item fica na fila) | imediato |
 | 2. Espera | Pool e thread de flush | `BIGQUERY_SHUTDOWN_DRAIN_SECONDS` (3 s) no total |
-| 3. Jobs não iniciados | Executa, na própria thread do encerramento, os `save_*` que nenhum worker começou. Eles só põem a linha no buffer | desprezível; até 1 s se um job já assumido por um worker ainda estiver chegando ao buffer |
-| 4. Flush final | Uma thread daemon por tabela, uma requisição só (sem o retry da lib). Falha aqui **não** grava a DLQ na thread: deixa o lote em voo para a etapa 5 | `BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS` (5 s) no total |
-| 5. DLQ | Tudo o que sobrou sem confirmação (buffer mais lotes em voo) vai à DLQ, agrupado por tabela | `REDIS_DLQ_TIMEOUT_SECONDS` (5 s) por tabela com o Redis mudo, antes de cair no arquivo |
+| 3. Jobs não iniciados | Executa, na própria thread do encerramento, os `save_*` que nenhum worker começou. Eles só põem a linha no buffer | desprezível; até 1 s se um job já assumido por um worker ainda estiver chegando ao buffer. Passado esse prazo, o job é executado de novo aqui |
+| 4. Flush final | Uma thread daemon por tabela, uma requisição por bloco de até 200 linhas (sem o retry da lib). Falha aqui **não** grava a DLQ na thread: deixa o lote em voo para a etapa 5 | `BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS` (5 s) no total |
+| 5. DLQ | Tudo o que sobrou sem confirmação (buffer mais lotes em voo) vai à DLQ, agrupado por tabela em itens de até 200 linhas | `REDIS_DLQ_TIMEOUT_SECONDS` (5 s) por item com o Redis mudo, antes de cair no arquivo |
 
 A espera da etapa 2 reduz duplicata, não evita perda: o que não terminar nela continua em algum lugar da invariante. A ordem entre a 4 e a 5 evita duplicar na DLQ. Uma thread do flush final que estoura o prazo é abandonada (é daemon) e o lote dela continua em voo; se ela mesma gravasse a DLQ, a etapa 5 gravaria de novo. Invertidas, tudo iria à DLQ antes de o BigQuery ser tentado.
 
@@ -411,10 +413,10 @@ A espera da etapa 2 reduz duplicata, não evita perda: o que não terminar nela 
 | Etapa 2 | 3 s |
 | Etapa 3 | até 1 s |
 | Etapa 4 | 5 s |
-| Etapa 5, com 3 tabelas (`mcp`, `cor_alerts`, `cor_alerts_queue`) × 5 s | 15 s |
+| Etapa 5, com 3 tabelas (`mcp`, `cor_alerts`, `cor_alerts_queue`) e até 200 linhas sem confirmação em cada uma: 3 itens × 5 s | 15 s |
 | **Pior caso depois do SIGTERM** | **~26 s** |
 
-Com os 10 s de `preStop`, são ~36 s dentro dos 60 s da D14. Nenhuma variável de ambiente nova: as três variáveis são as mesmas, e o que cada uma limita é que mudou (ver "Configuração").
+Com os 10 s de `preStop`, são ~36 s dentro dos 60 s da D14. O normal é ficar bem abaixo de 200 linhas por tabela (um lote incompleto por tabela mais os lotes dos 4 workers). Cada bloco de 200 linhas a mais soma 5 s se o Redis estiver mudo: com 7 itens a mais (~1 400 linhas, fila do pool acumulada por um BigQuery lento), a conta passa dos 60 s e o SIGKILL leva o resto (risco aceito 2). Nenhuma variável de ambiente nova: as três variáveis são as mesmas, e o que cada uma limita é que mudou (ver "Configuração").
 
 **Segundo sinal.** Durante o encerramento, um segundo SIGTERM ou SIGINT é ignorado. Antes, ele delegava ao handler padrão e matava o processo no meio do flush.
 
@@ -432,7 +434,7 @@ Alternativas descartadas:
 **Riscos aceitos**
 
 1. **Duplicata.** Uma requisição abandonada na etapa 4 pode ser confirmada pelo BigQuery depois de o lote ir à DLQ, e o replay a grava de novo. É a D4: ao menos uma vez. O `insertId` só deduplica em regime de melhor esforço, por cerca de 1 min. Isso inclui `cor_alerts_queue`: o consumidor (o pipeline Prefect `cor_alerts_aggregator`, no repositório `prefect_rj_iplanrio`) filtra o que já foi enviado por `alert_id`, via `cor_alerts_sent`, mas não deduplica as linhas ainda pendentes. Uma duplicata pendente conta duas vezes no cluster (limiar de disparo imediato de 5 relatos, descrição repetida), sem gerar um segundo despacho.
-2. **BigQuery e Redis fora ao mesmo tempo no encerramento.** A DLQ cai no arquivo, que fica no disco efêmero do pod (ver "Limitação conhecida") e vai embora com ele. Aqui ainda se perde.
+2. **BigQuery e Redis fora ao mesmo tempo no encerramento.** A DLQ cai no arquivo, que fica no disco efêmero do pod (ver "Limitação conhecida") e vai embora com ele. Aqui ainda se perde. Com o Redis mudo, que aceita a conexão e não responde, cada item custa 5 s antes de cair no arquivo, e um acúmulo grande estoura o prazo (ver "Orçamento").
 3. **SIGKILL direto** (OOM, nó perdido). Nenhum handler roda, e se perdem o buffer, os lotes em voo e os jobs na fila.
 
 ## Limitação conhecida
@@ -456,7 +458,7 @@ Todas as variáveis têm default e `action="ignore"` — nenhuma entra em `REQUI
 | `BIGQUERY_BATCH_MAX_BUFFERED_ROWS` | 10000 | teto do buffer em memória |
 | `BIGQUERY_WRITE_MAX_WORKERS` | 4 | tamanho do pool `bq-write` |
 | `BIGQUERY_WRITE_TIMEOUT_SECONDS` | 10.0 | teto por chamada de insert |
-| `BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS` | 5.0 | teto **total** do flush final no encerramento (uma requisição por tabela, em paralelo; D22, etapa 4) |
+| `BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS` | 5.0 | teto **total** do flush final no encerramento (uma requisição por bloco de até 200 linhas, as tabelas em paralelo; D22, etapa 4) |
 | `BIGQUERY_DLQ_MAX_ITEMS` | 1000 | teto por chave da DLQ |
 | `BIGQUERY_DLQ_TTL_SECONDS` | 604800 | validade das chaves da DLQ |
 | `BIGQUERY_DLQ_DRAIN_INTERVAL_SECONDS` | 300 | intervalo do worker de drain |

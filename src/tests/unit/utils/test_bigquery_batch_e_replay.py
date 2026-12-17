@@ -380,6 +380,41 @@ def test_estouro_do_teto_da_dlq_e_logado_como_critico(monkeypatch, app_context):
     assert criticos and "DESCARTADOS" in criticos[0]
 
 
+def _dlq_indisponivel(monkeypatch, module):
+    """Redis fora e arquivo que não grava."""
+
+    def _disco_cheio(*_):
+        raise OSError("disco sintético cheio")
+
+    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: None)
+    monkeypatch.setattr(module, "_anexar_com_teto", _disco_cheio)
+
+
+def test_dlq_sem_redis_nem_arquivo_levanta_e_nao_conta_a_linha(monkeypatch):
+    """Sem a exceção, o encerramento contaria como salvo o que se perdeu."""
+    module = _carregar_bigquery(monkeypatch, "bq_dlq_indisponivel")
+    _dlq_indisponivel(monkeypatch, module)
+
+    with pytest.raises(module.DlqIndisponivelError):
+        module._persist_to_dlq("proj.ds.tbl", [{"a": 1}], "falhou")
+
+    assert module.get_bigquery_write_metrics()["rows_to_dlq"] == 0
+
+
+def test_insert_com_dlq_indisponivel_propaga_a_falha_do_insert(monkeypatch):
+    """Quem chamou precisa saber por que a escrita falhou, não por que a DLQ falhou."""
+    module = _carregar_bigquery(monkeypatch, "bq_dlq_indisponivel_insert")
+    _dlq_indisponivel(monkeypatch, module)
+
+    def _bigquery_fora(*_args, **_kwargs):
+        raise RuntimeError("BigQuery sintético fora")
+
+    monkeypatch.setattr(module, "_insert_rows_json_raw", _bigquery_fora)
+
+    with pytest.raises(RuntimeError, match="BigQuery sintético fora"):
+        module.insert_rows_json_with_retry_and_dlq("proj.ds.tbl", [{"a": 1}])
+
+
 @pytest.mark.parametrize(
     "nome, esperado",
     [

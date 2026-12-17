@@ -744,10 +744,10 @@ def test_sigterm_com_redis_mudo_e_bigquery_fora_respeita_o_prazo_e_usa_a_dlq_em_
 ):
     """Redis que aceita e não responde, BigQuery fora, linhas em 3 tabelas.
 
-    A DLQ tenta o Redis antes do arquivo, e cada tentativa espera o timeout do
-    socket. Se o flush final gravasse uma tabela por vez, o tempo somaria por
-    tabela e estouraria o prazo; o encerramento tem de terminar em menos de 30 s
-    com tudo no arquivo.
+    A DLQ tenta o Redis antes do arquivo, e cada item espera o timeout do
+    socket. O encerramento tem de terminar dentro do prazo com tudo no arquivo.
+    O paralelismo do flush final entre as tabelas não é provado aqui, e sim em
+    `test_flush_final_grava_as_tabelas_em_paralelo` (`test_bq_writer.py`).
     """
     tabelas = [f"{PROJETO}.{DATASET}.tabela_{nome}" for nome in "abc"]
     linhas = [

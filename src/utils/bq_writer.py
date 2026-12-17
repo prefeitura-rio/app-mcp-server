@@ -21,9 +21,9 @@ confirmado no BigQuery ou gravado na DLQ. Linha em dois lugares vira duplicata,
 que a entrega ao menos uma vez aceita (ADR CHATR-103, D4 e D22); linha em nenhum
 é a perda que este módulo existe para impedir.
 
-Os registros (`_jobs`, `_em_voo`, `_entregando`) não têm lock próprio: só usam
-operações de `dict` e `set` que o CPython executa de forma atômica, com chaves
-inteiras. Assim o handler de sinal nunca espera por eles.
+Os registros (`_jobs` e `_em_voo`) não têm lock próprio: só usam operações de
+`dict` que o CPython executa de forma atômica, com chaves inteiras, e quem os
+percorre percorre uma cópia. Assim o handler de sinal nunca espera por eles.
 
 Dependências
 ------------
@@ -41,7 +41,7 @@ import itertools
 import signal
 import threading
 import time
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future, InvalidStateError, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -63,7 +63,8 @@ METRICS_LOCK_TIMEOUT_SECONDS = 0.25
 
 # No encerramento, quanto esperar por um job que um worker já assumiu mas cuja
 # linha ainda não chegou ao buffer nem ao registro em voo. Entre os dois pontos
-# só há CPU (serializar a linha), então o normal é não esperar nada.
+# só há CPU (serializar a linha), então o normal é não esperar nada. Passado o
+# prazo, o encerramento executa o job de novo (ver `_executar_pendentes`).
 ENTREGA_TIMEOUT_SECONDS = 1.0
 
 # Teto de linhas por insert final e por item da DLQ. O normal são poucas dezenas;
@@ -94,22 +95,31 @@ class _Lote:
 
 
 class _Job:
-    """Uma escrita aceita e ainda não concluída, com o futuro de quem a pediu."""
+    """Uma escrita aceita e ainda não entregue, com o futuro de quem a pediu."""
 
     def __init__(self, funcao: Callable[[], Any]) -> None:
         self._funcao = funcao
+        self._dono = threading.Lock()
         self.futuro: Future = Future()
         # Já nasce "em execução" para não ser cancelável: a task que desiste de
         # esperar (`wait_for`, request cancelado) não pode levar a linha junto.
         self.futuro.set_running_or_notify_cancel()
 
+    def assumir(self) -> bool:
+        """Reivindica o job, de forma atômica. Só a primeira chamada ganha."""
+        return self._dono.acquire(blocking=False)
+
     def executar(self) -> None:
+        # O encerramento pode executar de novo um job que o worker não entregou
+        # a tempo. Quem terminar primeiro responde a quem pediu.
         try:
             resultado = self._funcao()
         except BaseException as e:
-            self.futuro.set_exception(e)
+            with contextlib.suppress(InvalidStateError):
+                self.futuro.set_exception(e)
         else:
-            self.futuro.set_result(resultado)
+            with contextlib.suppress(InvalidStateError):
+                self.futuro.set_result(resultado)
 
 
 class _ExecutorDeJobs(Executor):
@@ -131,13 +141,12 @@ class BigQueryWriter:
 
     Args:
         config: limites e prazos.
-        inserir: `inserir(tabela, linhas, **prazos)`. Grava o lote; em falha, já
-            o mandou para a DLQ antes de levantar.
-        inserir_sem_dlq: mesma assinatura, mas a falha só levanta. É o insert do
-            flush final, em que a DLQ é uma etapa à parte (ver `stop`).
-        persistir_dlq: `persistir_dlq(tabela, linhas, erro)`. Recebe o que é
-            expulso do buffer pelo teto e o que sobra sem confirmação no
-            encerramento.
+        inserir: `inserir(tabela, linhas, **prazos)`. Grava o lote ou levanta,
+            sem tocar a DLQ: quem a grava é o writer, pelo registro em voo, para
+            que o mesmo lote não chegue a ela duas vezes.
+        persistir_dlq: `persistir_dlq(tabela, linhas, erro)`. Recebe o que falhou
+            no insert, o que é expulso do buffer pelo teto e o que sobra sem
+            confirmação no encerramento. Levanta se não gravou em lugar nenhum.
     """
 
     def __init__(
@@ -145,12 +154,10 @@ class BigQueryWriter:
         *,
         config: WriterConfig,
         inserir: Callable[..., None],
-        inserir_sem_dlq: Callable[..., None],
         persistir_dlq: Callable[[str, list, str], None],
     ) -> None:
         self._config = config
         self._inserir = inserir
-        self._inserir_sem_dlq = inserir_sem_dlq
         self._persistir_dlq = persistir_dlq
 
         self._buffer: dict[str, list[dict]] = {}
@@ -160,9 +167,8 @@ class BigQueryWriter:
         self._ids = itertools.count()
         self._jobs: dict[int, _Job] = {}
         self._em_voo: dict[int, _Lote] = {}
-        # Threads que assumiram um job e ainda não puseram a linha dele em
-        # `_buffer` nem em `_em_voo`.
-        self._entregando: set[int] = set()
+        # O job que a thread está executando e cuja linha ainda não entregou.
+        self._local = threading.local()
 
         self._flush_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -335,19 +341,31 @@ class BigQueryWriter:
         return job.futuro
 
     def _executar_job(self, chave: int) -> None:
-        """Assume o job e o executa; não faz nada se outra thread já o assumiu.
+        """Assume o job e o executa; não faz nada se outra thread já o assumiu."""
+        job = self._jobs.get(chave)
+        if job is not None and job.assumir():
+            self._rodar(chave, job)
 
-        A thread se declara em `_entregando` *antes* de tirar o job do registro,
-        e sai de lá quando a linha chega ao buffer ou ao registro em voo.
+    def _rodar(self, chave: int, job: _Job) -> None:
+        """Executa o job, que fica no registro até a linha chegar a outro lugar.
+
+        A saída normal é por `_entregue`, quando a linha entra no buffer ou no
+        registro em voo. O `finally` cobre o job que termina sem entregar nada.
         """
-        thread = threading.get_ident()
-        self._entregando.add(thread)
+        anterior = getattr(self._local, "job", None)
+        self._local.job = chave
         try:
-            job = self._jobs.pop(chave, None)
-            if job is not None:
-                job.executar()
+            job.executar()
         finally:
-            self._entregando.discard(thread)
+            self._local.job = anterior
+            self._jobs.pop(chave, None)
+
+    def _entregue(self) -> None:
+        """A linha do job desta thread chegou ao buffer ou ao registro em voo."""
+        chave = getattr(self._local, "job", None)
+        if chave is not None:
+            self._local.job = None
+            self._jobs.pop(chave, None)
 
     # -- lotes em voo ------------------------------------------------------
 
@@ -355,30 +373,34 @@ class BigQueryWriter:
         """Põe o lote no registro em voo. Chamar antes de tirá-lo da origem."""
         chave = next(self._ids)
         self._em_voo[chave] = _Lote(tabela, linhas)
-        self._entregando.discard(threading.get_ident())
+        self._entregue()
         return chave
 
     def _gravar(self, chave: int, **prazos: Any) -> None:
-        """Grava um lote em voo e o tira do registro.
+        """Grava um lote em voo e o tira do registro; na falha, vai para a DLQ.
 
-        `inserir` que levanta já gravou a DLQ, então a falha também encerra o
-        lote. O que não é `Exception` não dá essa garantia, e o lote fica.
+        A DLQ passa pelo registro, e não fica a cargo do insert, porque o
+        encerramento pode ter levado o lote a ela enquanto o insert corria: aí
+        `_desviar` não acha o lote e não grava de novo. Se a DLQ também falhar,
+        o lote fica no registro para a última etapa do encerramento. O que não é
+        `Exception` não passa por aqui, e o lote também fica.
         """
         lote = self._em_voo.get(chave)
         if lote is None:
             return  # o encerramento já o mandou para a DLQ
         try:
             self._inserir(lote.tabela, lote.linhas, **prazos)
-        except Exception:
-            self._em_voo.pop(chave, None)
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                self._desviar([chave], str(e))
             raise
         self._em_voo.pop(chave, None)
 
     def _desviar(self, chaves: list[int], erro: str) -> None:
         """Grava na DLQ, num item só, lotes em voo da mesma tabela.
 
-        Se a gravação levantar, os lotes ficam no registro, e o encerramento
-        tenta de novo.
+        Se a gravação levantar, os lotes ficam no registro: o encerramento tenta
+        de novo e, se falhar outra vez, conta as linhas como perdidas no resumo.
         """
         lotes = [lote for chave in chaves if (lote := self._em_voo.get(chave))]
         if not lotes:
@@ -414,7 +436,7 @@ class BigQueryWriter:
             return
         try:
             self._buffer.setdefault(tabela, []).append(linha)
-            self._entregando.discard(threading.get_ident())
+            self._entregue()
             self.bump("rows_enqueued")
 
             # No encerramento, quem grava é o flush final: uma thread que
@@ -541,7 +563,8 @@ class BigQueryWriter:
 
         1. Modo de encerramento: escrita nova só vai ao buffer, e o backoff para.
         2. Espera o pool e a thread de flush, `shutdown_drain_s` no total.
-        3. Executa aqui os jobs que nenhum worker começou.
+        3. Executa aqui os jobs que nenhum worker começou, e de novo os que um
+           worker assumiu e não entregou no prazo.
         4. Flush final, uma requisição por lote e `shutdown_timeout_s` no total.
         5. O que sobrou sem confirmação, no buffer ou em voo, vai para a DLQ.
 
@@ -595,14 +618,24 @@ class BigQueryWriter:
             self._flush_thread.join(max(0.0, fim - time.monotonic()))
 
     def _executar_pendentes(self) -> None:
-        """Executa os jobs não iniciados e espera os que um worker já assumiu."""
-        while chaves := list(self._jobs):
-            for chave in chaves:
-                self._executar_job(chave)
+        """Executa os jobs que nenhum worker assumiu e garante os já assumidos.
 
+        Um job assumido sai do registro quando a linha dele chega ao buffer ou
+        ao registro em voo. O que não chegar em `ENTREGA_TIMEOUT_SECONDS` (worker
+        sem CPU, parado num lock) é executado de novo aqui. A linha pode sair
+        duas vezes, o que a entrega ao menos uma vez aceita; sem destino, não.
+        """
         fim = time.monotonic() + ENTREGA_TIMEOUT_SECONDS
-        while self._entregando and time.monotonic() < fim:
+        while self._jobs:
+            for chave, job in list(self._jobs.copy().items()):
+                if job.assumir():
+                    self._rodar(chave, job)
+            if not self._jobs or time.monotonic() >= fim:
+                break
             time.sleep(0.005)
+
+        for chave, job in list(self._jobs.copy().items()):
+            self._rodar(chave, job)
 
     def _retirar_buffer(self, *, exigir_lock: bool) -> list[int]:
         """Passa o buffer inteiro ao registro em voo, em blocos, e os devolve.
@@ -630,7 +663,7 @@ class BigQueryWriter:
     def _flush_final(self) -> None:
         """Grava o buffer com as tabelas em paralelo e um prazo para todas.
 
-        Em threads porque o `timeout` do insert não é teto (vale por leitura de
+        Em threads porque o `timeout` do insert não é teto (vale por operação de
         socket, e a renovação da credencial fica de fora). São daemon: a que não
         voltar morre com o processo, e o lote dela segue em voo até a DLQ.
         """
@@ -668,7 +701,7 @@ class BigQueryWriter:
             if lote is None:
                 continue
             try:
-                self._inserir_sem_dlq(
+                self._inserir(
                     lote.tabela,
                     lote.linhas,
                     max_retries=1,
@@ -684,13 +717,14 @@ class BigQueryWriter:
     def _desviar_restante(self) -> None:
         """Manda à DLQ tudo que não foi confirmado: buffer e lotes em voo.
 
-        Agrupa por tabela porque, com o Redis mudo, cada item custa um timeout.
+        Agrupa por tabela, em itens de até `MAX_LINHAS_POR_BLOCO` linhas, porque
+        com o Redis mudo cada item custa um timeout antes de cair no arquivo.
         """
         self._retirar_buffer(exigir_lock=False)
 
         blocos: list[tuple[str, list[int]]] = []
         abertos: dict[str, tuple[list[int], int]] = {}
-        for chave, lote in list(self._em_voo.items()):
+        for chave, lote in list(self._em_voo.copy().items()):
             bloco, linhas = abertos.get(lote.tabela, ([], 0))
             if not bloco or linhas + len(lote.linhas) > MAX_LINHAS_POR_BLOCO:
                 bloco, linhas = [], 0
@@ -708,9 +742,19 @@ class BigQueryWriter:
             self._etapa("DLQ", functools.partial(self._desviar, bloco, motivo))
 
     def _resumir(self, inicio: float, antes: dict) -> None:
-        """Uma linha por encerramento, só com contagens e duração."""
+        """Uma linha por encerramento, só com contagens e duração.
+
+        O que ficou no registro em voo depois da etapa 5 é o que a DLQ não
+        aceitou (Redis e arquivo falharam): perda, e sai como `critical`.
+        """
         gravadas = self._counters["rows_written"] - antes["rows_written"]
         na_dlq = self._counters["rows_to_dlq"] - antes["rows_to_dlq"]
+        perdidas = sum(len(lote.linhas) for lote in self._em_voo.copy().values())
+        if perdidas:
+            logger.critical(
+                f"Encerramento da escrita do BigQuery: {perdidas} linha(s) sem "
+                "destino, porque a DLQ não as aceitou (nem Redis nem arquivo)."
+            )
         # Num sinal a linha sai sempre: é a prova, no log do rollout, de que o
         # encerramento rodou. Pelo `atexit` (CLI, testes), só com novidade.
         if not (self._por_sinal or gravadas or na_dlq):

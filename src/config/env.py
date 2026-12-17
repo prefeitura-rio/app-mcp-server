@@ -303,14 +303,16 @@ BIGQUERY_BATCH_MAX_BUFFERED_ROWS = int(
 )
 # Tamanho do pool de threads dedicado às escritas (log/alerta e drain
 # da DLQ). Mesmo motivo do pool de leitura: o retry com backoff de
-# `insert_rows_json_with_retry_and_dlq` segura a thread entre as tentativas, e no
+# `_insert_rows_json_raw` segura a thread entre as tentativas, e no
 # executor default essas threads são as mesmas que atendem qualquer outra
 # chamada bloqueante do app. Pequeno de propósito — escrita é assíncrona ao
 # usuário e não precisa de paralelismo alto.
 BIGQUERY_WRITE_MAX_WORKERS = int(
     getenv_or_action("BIGQUERY_WRITE_MAX_WORKERS", default="4", action="ignore")
 )
-# Teto de tempo de cada chamada de insert. Sem ele, o `insert_rows_json` herda
+# Prazo de cada operação de socket do insert (conectar, cada leitura): não é
+# teto da chamada inteira, uma resposta que chega aos poucos passa dele. Ainda
+# assim é indispensável. Sem ele, o `insert_rows_json` herda
 # o default do transporte e pode não voltar — o que é grave num ponto
 # específico: o flush de encerramento roda dentro do handler de sinal, e uma
 # chamada pendurada ali segura o processo até o Kubernetes perder a paciência e
