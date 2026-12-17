@@ -160,6 +160,7 @@ def create_app() -> FastMCP:
             static_tokens=static_tokens,
             realms=keycloak_realms,
             allowed_azp=env.KEYCLOAK_TRUSTED_CLIENTS,
+            metrics=get_metrics(),
         )
 
     # Inicializa o servidor FastMCP

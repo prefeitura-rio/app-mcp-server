@@ -23,6 +23,12 @@ FECHADO e pequeno de valores possíveis:
   `src/app.py`; nunca o payload/argumentos da chamada).
 - `status`: `"success"` ou `"error"` (2 valores).
 - `dependency.name`: hoje só `"redis"`.
+- `auth.reason`: motivo da recusa de um token, das constantes `MOTIVO_*` de
+  `src/middleware/keycloak_verifier.py` (9 valores).
+- `auth.issuer`: um dos issuers configurados em `KEYCLOAK_ISSUER`, `"unknown"`
+  (JWT de outro issuer) ou `"none"` (não é JWT).
+- `auth.azp`: só quando a assinatura conferiu; um client de
+  `KEYCLOAK_TRUSTED_CLIENTS` ou `"other"`.
 
 Nenhum atributo carrega `user_id`, CPF, ID de sessão, prompt do usuário, URL
 ou texto de exceção — para isso já existe `/health/detail`
@@ -51,7 +57,7 @@ class Metrics:
     """Estado, configuração e gravação das métricas OTel do processo.
 
     `enabled` diz se as métricas foram configuradas com sucesso; a configuração
-    já ter sido tentada é o que torna `setup()` idempotente. Os cinco
+    já ter sido tentada é o que torna `setup()` idempotente. Os
     instrumentos são atributos da instância e só existem depois de ativada.
 
     `Metrics(provider=...)` cria uma instância já ativa a partir de um
@@ -69,6 +75,7 @@ class Metrics:
         self._tool_calls_active: Optional[UpDownCounter] = None
         self._dependency_duration: Optional[Histogram] = None
         self._dependency_errors_total: Optional[Counter] = None
+        self._auth_rejected_total: Optional[Counter] = None
 
         if provider is not None:
             self._activate(provider)
@@ -118,6 +125,11 @@ class Metrics:
             "mcp.dependency.errors",
             unit="1",
             description="Falhas de chamadas a dependências internas, por nome.",
+        )
+        self._auth_rejected_total = meter.create_counter(
+            "mcp.auth.rejected",
+            unit="1",
+            description="Tokens recusados (401), por motivo, issuer e azp.",
         )
         self._enabled = True
 
@@ -241,6 +253,23 @@ class Metrics:
         )
         if not success:
             error_counter.add(1, {"dependency.name": dependency})
+
+    def record_auth_rejection(
+        self, reason: str, *, issuer: str, azp: Optional[str] = None
+    ) -> None:
+        """Conta um token recusado (CHATR-497).
+
+        Quem chama já normaliza os rótulos para um conjunto fechado (ver
+        `HybridTokenVerifier._registrar_recusa`): `azp` ausente quando a
+        assinatura não conferiu.
+        """
+        counter = self._auth_rejected_total
+        if counter is None:
+            return
+        attrs = {"auth.reason": reason, "auth.issuer": issuer}
+        if azp is not None:
+            attrs["auth.azp"] = azp
+        counter.add(1, attrs)
 
 
 # Instância do processo: o `MeterProvider` do OTel também é um só por processo.
