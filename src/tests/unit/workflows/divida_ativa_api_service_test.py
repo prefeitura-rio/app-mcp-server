@@ -16,7 +16,7 @@ async def test_consultar_debitos_usa_contrato_da_tool(monkeypatch):
 
     monkeypatch.setattr(module, "consultar_debitos_tool", fake_consultar_debitos)
 
-    service = module.DividaAtivaAPIService(user_id="unit-test-user")
+    service = module.DividaAtivaAPIService()
     result = await service.consultar_debitos(
         "auto_infracao",
         "AI-98765",
@@ -48,7 +48,7 @@ async def test_emitir_guia_a_vista_usa_contrato_da_tool(monkeypatch):
 
     monkeypatch.setattr(module, "emitir_guia_a_vista_tool", fake_emitir_guia_a_vista)
 
-    service = module.DividaAtivaAPIService(user_id="unit-test-user")
+    service = module.DividaAtivaAPIService()
     result = await service.emitir_guia_a_vista(cdas=["CDA-1"], efs=["EF-1"])
 
     assert result["link"] == "https://example.com/guia.pdf"
@@ -73,7 +73,7 @@ async def test_emitir_guia_a_vista_remove_cdas_e_efs_duplicadas(monkeypatch):
 
     monkeypatch.setattr(module, "emitir_guia_a_vista_tool", fake_emitir_guia_a_vista)
 
-    service = module.DividaAtivaAPIService(user_id="unit-test-user")
+    service = module.DividaAtivaAPIService()
     await service.emitir_guia_a_vista(
         cdas=["CDA-1", "CDA-1", "CDA-2"],
         efs=["EF-1", "EF-1"],

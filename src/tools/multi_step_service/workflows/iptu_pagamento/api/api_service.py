@@ -217,17 +217,16 @@ class IPTUAPIService:
     - Download PDF do DARM (DownloadPdfDARM)
     """
 
-    def __init__(self, user_id: str = "unknown"):
+    def __init__(self):
         """
         Inicializa o serviço com configurações da API.
 
-        Args:
-            user_id: ID do usuário (WhatsApp number) para tracking de erros
+        Não recebe o usuário: o report de erro ao interceptor lê o `user_id` do
+        contexto de request, no momento do envio (CHATR-148, CHATR-502).
         """
         self.api_base_url = env.IPTU_API_URL
         self.api_token = env.IPTU_API_TOKEN
         self.proxy = env.PROXY_URL
-        self.user_id = user_id
 
         logger.info(f"IPTUAPIService initialized with API URL: {self.api_base_url}")
 
@@ -587,7 +586,7 @@ class IPTUAPIService:
 
             if darm.qr_code_pix:
                 try:
-                    pix_page_service = IPTUPixPageService(user_id=self.user_id)
+                    pix_page_service = IPTUPixPageService()
                     darm.pix_page_url = await pix_page_service.create_pix_copy_page_url(
                         qr_code_pix=darm.qr_code_pix,
                         pix_code=darm.chave_pix,

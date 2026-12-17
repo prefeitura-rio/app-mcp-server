@@ -311,7 +311,7 @@ class DividaAtivaWorkflow(BaseWorkflow):
                 DividaAtivaAPIService,
             )
 
-            self._api_service = DividaAtivaAPIService(user_id=self._user_id)
+            self._api_service = DividaAtivaAPIService()
         return self._api_service
 
     async def execute(self, state: ServiceState, payload: dict) -> ServiceState:

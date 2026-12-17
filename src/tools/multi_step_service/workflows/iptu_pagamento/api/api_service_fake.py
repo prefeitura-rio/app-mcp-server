@@ -39,14 +39,8 @@ class IPTUAPIServiceFake:
     - 99990002: Simula erro 503 na geração de DARM
     """
 
-    def __init__(self, user_id: str = "unknown"):
-        """
-        Inicializa o serviço fake.
-
-        Args:
-            user_id: ID do usuário (para compatibilidade com API real)
-        """
-        self.user_id = user_id
+    def __init__(self):
+        """Inicializa o serviço fake, com a mesma assinatura do real."""
         logger.info("IPTUAPIServiceFake initialized - MOCK DATA MODE")
 
     @staticmethod

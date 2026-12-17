@@ -16,7 +16,10 @@ O que se prova aqui, sempre pelo destino real (o `customer_whatsapp_number` que
   funções decorados que perderam a lambda equivalente (memory, cor_alert,
   orquestrador, BigQuery);
 - nenhum `InterceptedHTTPClient` do código de produção recebe mais `user_id`,
-  a não ser um rótulo literal (que não é o usuário da request).
+  a não ser um rótulo literal (que não é o usuário da request);
+- os `api_service` dos workflows (grupo 4, CHATR-502) não aceitam nem guardam
+  `user_id`, e ninguém os constrói com ele: o `@interceptor` lê `self.user_id`
+  antes do contexto, então um serviço sem usuário reportaria "unknown".
 
 Todos os ids são sintéticos.
 """
@@ -359,6 +362,81 @@ def test_os_rotulos_permitidos_continuam_existindo():
     }
 
     assert achados == set(ROTULOS_PERMITIDOS.items())
+
+
+# ---------------------------------------------------------------------------
+# api_service dos workflows (grupo 4, CHATR-502): sem user_id, nem atributo
+# ---------------------------------------------------------------------------
+
+_WORKFLOWS = "src/tools/multi_step_service/workflows"
+# Arquivo -> classe. O `@interceptor` lê `args[0].user_id` antes do contexto de
+# request: uma classe daqui que voltasse a guardar `user_id` (padrão "unknown")
+# reportaria "unknown" dentro de uma tool call que tem usuário.
+SERVICOS_SEM_USER_ID = {
+    f"{_WORKFLOWS}/divida_ativa/api_service.py": "DividaAtivaAPIService",
+    f"{_WORKFLOWS}/iptu_pagamento/api/api_service.py": "IPTUAPIService",
+    f"{_WORKFLOWS}/iptu_pagamento/api/api_service_fake.py": "IPTUAPIServiceFake",
+    f"{_WORKFLOWS}/iptu_pagamento/pix_page_service.py": "IPTUPixPageService",
+}
+
+
+def _classe(relativo: str, nome: str) -> ast.ClassDef:
+    arvore = ast.parse((RAIZ_DO_SRC.parent / relativo).read_text(encoding="utf-8"))
+    achadas = [
+        no
+        for no in ast.walk(arvore)
+        if isinstance(no, ast.ClassDef) and no.name == nome
+    ]
+    # Se a classe mudar de nome ou de arquivo, o guard precisa mudar junto, e
+    # não passar em vazio
+    assert len(achadas) == 1, f"{nome} não está em {relativo}"
+    return achadas[0]
+
+
+def _usos_de_user_id_na_classe(classe: ast.ClassDef) -> list[str]:
+    """Parâmetros `user_id` de qualquer método e atributos `user_id` da classe."""
+    usos = []
+    for no in ast.walk(classe):
+        if isinstance(no, ast.arg) and no.arg == "user_id":
+            usos.append(f"parâmetro user_id (linha {no.lineno})")
+        elif isinstance(no, ast.Attribute) and no.attr == "user_id":
+            usos.append(f"atributo .user_id (linha {no.lineno})")
+        elif isinstance(no, ast.Name) and no.id == "user_id":
+            usos.append(f"nome user_id (linha {no.lineno})")
+    return usos
+
+
+@pytest.mark.parametrize(
+    ("relativo", "nome"), sorted(SERVICOS_SEM_USER_ID.items()), ids=lambda v: v[-30:]
+)
+def test_api_service_de_workflow_nao_aceita_nem_guarda_user_id(relativo, nome):
+    classe = _classe(relativo, nome)
+
+    assert _usos_de_user_id_na_classe(classe) == []
+
+
+def test_ninguem_constroi_api_service_de_workflow_com_user_id():
+    """Os workflows constroem os serviços sem argumento algum."""
+    nomes = set(SERVICOS_SEM_USER_ID.values())
+    construcoes = []
+    for caminho in sorted(RAIZ_DO_SRC.rglob("*.py")):
+        relativo = caminho.relative_to(RAIZ_DO_SRC.parent).as_posix()
+        if relativo.startswith("src/tests/"):
+            continue
+        for no in ast.walk(ast.parse(caminho.read_text(encoding="utf-8"))):
+            if isinstance(no, ast.Call) and _nome_da_chamada(no) in nomes:
+                construcoes.append((relativo, no))
+
+    # O guard não pode passar em vazio: os workflows constroem os três reais
+    # (o `IPTUPixPageService` pelo `IPTUAPIService`)
+    assert {_nome_da_chamada(no) for _, no in construcoes} == nomes
+
+    com_argumento = [
+        f"{relativo}:{no.lineno} {ast.unparse(no)}"
+        for relativo, no in construcoes
+        if no.args or no.keywords
+    ]
+    assert com_argumento == []
 
 
 # ---------------------------------------------------------------------------

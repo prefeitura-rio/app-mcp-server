@@ -128,13 +128,12 @@ class IPTUWorkflow(BaseWorkflow):
     @property
     def api_service(self):
         """
-        Propriedade lazy para criar API service com user_id correto.
-        O user_id é injetado no execute(), então criamos o service apenas quando necessário.
+        Propriedade lazy para criar o API service apenas quando necessário.
+        O service não recebe o usuário: o report de erro lê o contexto de request.
         """
         if self._api_service is None:
             if not self._use_fake_api:
-                # Cria API service com user_id do workflow
-                self._api_service = IPTUAPIService(user_id=self._user_id)
+                self._api_service = IPTUAPIService()
             else:
                 self._api_service = IPTUAPIServiceFake()
         return self._api_service
