@@ -110,12 +110,13 @@ class _Ambiente:
     logger); o caminho de `get_pluscode_coords_equipments` e de
     `get_bigquery_result` é o real."""
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, app_context):
         self.redis = _RedisFalso()
         self.logs: list[str] = []
         self.exporter = InMemorySpanExporter()
         self.consultas = 0
         self._monkeypatch = monkeypatch
+        self._app_context = app_context
 
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(self.exporter))
@@ -150,10 +151,7 @@ class _Ambiente:
         self._monkeypatch.setattr(pluscode_service, "_geocodificar", geocodificar)
 
     def redis_atual(self, redis) -> None:
-        async def cliente():
-            return redis
-
-        self._monkeypatch.setattr(bigquery, "get_async_redis_client", cliente)
+        self._app_context.redis_async = redis
 
     def query(self, *, linhas=None, erro=None, atraso: float = 0.0) -> None:
         async def executar(*_args, **_kwargs):
@@ -210,8 +208,8 @@ class _Ambiente:
 
 
 @pytest.fixture
-def amb(monkeypatch):
-    ambiente = _Ambiente(monkeypatch)
+def amb(monkeypatch, app_context):
+    ambiente = _Ambiente(monkeypatch, app_context)
     yield ambiente
     ambiente.encerrar()
 

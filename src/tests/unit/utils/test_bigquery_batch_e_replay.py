@@ -346,7 +346,7 @@ class _Pipeline:
         return [self._tamanho] + [True] * (len(self._comandos) - 1)
 
 
-def test_dlq_grava_com_teto_e_validade(monkeypatch):
+def test_dlq_grava_com_teto_e_validade(monkeypatch, app_context):
     """A DLQ divide instância com o cache: sem teto ela derruba o cache junto."""
     module = _carregar_bigquery(
         monkeypatch,
@@ -355,11 +355,7 @@ def test_dlq_grava_com_teto_e_validade(monkeypatch):
         BIGQUERY_DLQ_TTL_SECONDS=3600,
     )
     comandos = []
-    monkeypatch.setattr(
-        module,
-        "_get_sync_redis_client",
-        lambda: types.SimpleNamespace(pipeline=lambda: _Pipeline(comandos)),
-    )
+    app_context.redis_sync = types.SimpleNamespace(pipeline=lambda: _Pipeline(comandos))
 
     module._persist_to_dlq("proj.ds.tbl", [{"a": 1}], "falhou")
 
@@ -369,19 +365,15 @@ def test_dlq_grava_com_teto_e_validade(monkeypatch):
     assert comandos[2] == ("expire", "bq_dlq:proj.ds.tbl", 3600)
 
 
-def test_estouro_do_teto_da_dlq_e_logado_como_critico(monkeypatch):
+def test_estouro_do_teto_da_dlq_e_logado_como_critico(monkeypatch, app_context):
     """Descarte de DLQ é perda definitiva — não pode passar como aviso."""
     module = _carregar_bigquery(
         monkeypatch, "bq_dlq_estouro", BIGQUERY_DLQ_MAX_ITEMS=10
     )
     criticos = []
     monkeypatch.setattr(module.logger, "critical", lambda msg: criticos.append(msg))
-    monkeypatch.setattr(
-        module,
-        "_get_sync_redis_client",
-        # RPUSH devolvendo 12 com teto 10: dois itens foram descartados.
-        lambda: types.SimpleNamespace(pipeline=lambda: _Pipeline([], 12)),
-    )
+    # RPUSH devolvendo 12 com teto 10: dois itens foram descartados.
+    app_context.redis_sync = types.SimpleNamespace(pipeline=lambda: _Pipeline([], 12))
 
     module._persist_to_dlq("proj.ds.tbl", [{"a": 1}], "falhou")
 
@@ -508,12 +500,12 @@ def _item_dlq(tabela="proj.ds.tbl", payload=None):
     )
 
 
-def test_replay_devolve_o_item_ao_bigquery_e_esvazia_a_fila(monkeypatch):
+def test_replay_devolve_o_item_ao_bigquery_e_esvazia_a_fila(monkeypatch, app_context):
     """O critério de aceite do CHATR-126: o payload volta para a tabela."""
     module = _carregar_bigquery(monkeypatch, "bq_replay_ok")
     chamadas = _espionar_bigquery(monkeypatch, module)
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module._replay_dlq_redis(limite=10)
 
@@ -525,12 +517,12 @@ def test_replay_devolve_o_item_ao_bigquery_e_esvazia_a_fila(monkeypatch):
     assert module.get_bigquery_write_metrics()["rows_replayed"] == 1
 
 
-def test_falha_transitoria_mantem_o_item_na_fila(monkeypatch):
+def test_falha_transitoria_mantem_o_item_na_fila(monkeypatch, app_context):
     """Se o BigQuery ainda está fora, o item não pode sair da DLQ."""
     module = _carregar_bigquery(monkeypatch, "bq_replay_transitorio")
     _espionar_bigquery(monkeypatch, module, erro=ServiceUnavailable("503"))
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module._replay_dlq_redis(limite=10)
 
@@ -539,14 +531,14 @@ def test_falha_transitoria_mantem_o_item_na_fila(monkeypatch):
     assert len(redis.listas["bq_dlq:proj.ds.tbl"]) == 1, "o item foi perdido"
 
 
-def test_payload_recusado_para_sempre_sai_da_frente(monkeypatch):
+def test_payload_recusado_para_sempre_sai_da_frente(monkeypatch, app_context):
     """Um registro malformado não pode bloquear a fila inteira atrás dele."""
     module = _carregar_bigquery(monkeypatch, "bq_replay_poison")
     _espionar_bigquery(monkeypatch, module, erro=BadRequest("schema inválido"))
     redis = _RedisFalso(
         {"bq_dlq:proj.ds.tbl": [_item_dlq(), _item_dlq(payload=[{"b": 2}])]}
     )
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module._replay_dlq_redis(limite=10)
 
@@ -556,7 +548,7 @@ def test_payload_recusado_para_sempre_sai_da_frente(monkeypatch):
     assert len(redis.listas["bq_dlq_poison:proj.ds.tbl"]) == 2
 
 
-def test_poison_cheio_descarta_o_mais_antigo_com_log_critico(monkeypatch):
+def test_poison_cheio_descarta_o_mais_antigo_com_log_critico(monkeypatch, app_context):
     """O poison tem o mesmo teto da DLQ — e o mesmo corte pela cabeça.
 
     Mover um item para uma chave que já está no teto empurra o mais antigo para
@@ -576,7 +568,7 @@ def test_poison_cheio_descarta_o_mais_antigo_com_log_critico(monkeypatch):
             ],
         }
     )
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
     criticos = []
     monkeypatch.setattr(
         module.logger, "critical", lambda msg, *_a, **_k: criticos.append(msg)
@@ -593,11 +585,11 @@ def test_poison_cheio_descarta_o_mais_antigo_com_log_critico(monkeypatch):
     assert module.get_bigquery_write_metrics()["dlq_items_dropped"] == 1
 
 
-def test_item_ilegivel_vai_para_poison_em_vez_de_travar(monkeypatch):
+def test_item_ilegivel_vai_para_poison_em_vez_de_travar(monkeypatch, app_context):
     module = _carregar_bigquery(monkeypatch, "bq_replay_ilegivel")
     _espionar_bigquery(monkeypatch, module)
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": ["{isso não é json", _item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module._replay_dlq_redis(limite=10)
 
@@ -605,11 +597,11 @@ def test_item_ilegivel_vai_para_poison_em_vez_de_travar(monkeypatch):
     assert resumo["itens"] == 1, "o item válido atrás do ilegível não foi processado"
 
 
-def test_replay_respeita_o_limite(monkeypatch):
+def test_replay_respeita_o_limite(monkeypatch, app_context):
     module = _carregar_bigquery(monkeypatch, "bq_replay_limite")
     chamadas = _espionar_bigquery(monkeypatch, module)
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq() for _ in range(5)]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module._replay_dlq_redis(limite=2)
 
@@ -618,12 +610,12 @@ def test_replay_respeita_o_limite(monkeypatch):
     assert resumo["pendentes"] == 3
 
 
-def test_dry_run_nao_consome_a_fila(monkeypatch):
+def test_dry_run_nao_consome_a_fila(monkeypatch, app_context):
     """Conferir o que está parado não pode alterar nada."""
     module = _carregar_bigquery(monkeypatch, "bq_replay_dryrun")
     chamadas = _espionar_bigquery(monkeypatch, module)
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq(), _item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module._replay_dlq_redis(limite=10, dry_run=True)
 
@@ -632,13 +624,13 @@ def test_dry_run_nao_consome_a_fila(monkeypatch):
     assert resumo["pendentes"] == 2
 
 
-def test_drain_concorrente_e_serializado_pelo_lock(monkeypatch):
+def test_drain_concorrente_e_serializado_pelo_lock(monkeypatch, app_context):
     """Duas réplicas drenando ao mesmo tempo duplicariam as linhas."""
     module = _carregar_bigquery(monkeypatch, "bq_replay_lock")
     _espionar_bigquery(monkeypatch, module)
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq()]})
     redis.strings[module._DLQ_DRAIN_LOCK_KEY] = "outra-replica"
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module._replay_dlq_redis(limite=10)
 
@@ -647,11 +639,11 @@ def test_drain_concorrente_e_serializado_pelo_lock(monkeypatch):
     assert redis.strings[module._DLQ_DRAIN_LOCK_KEY] == "outra-replica"
 
 
-def test_lock_e_liberado_ao_fim_do_drain(monkeypatch):
+def test_lock_e_liberado_ao_fim_do_drain(monkeypatch, app_context):
     module = _carregar_bigquery(monkeypatch, "bq_replay_lock_livre")
     _espionar_bigquery(monkeypatch, module)
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     module._replay_dlq_redis(limite=10)
 
@@ -728,7 +720,7 @@ def test_arquivo_processing_orfao_e_adotado(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_profundidade_soma_redis_poison_e_arquivos(monkeypatch, tmp_path):
+def test_profundidade_soma_redis_poison_e_arquivos(monkeypatch, tmp_path, app_context):
     """Sem esta medida ninguém descobre que há dado parado."""
     module = _carregar_bigquery(monkeypatch, "bq_profundidade", DATA_DIR=str(tmp_path))
     redis = _RedisFalso(
@@ -737,7 +729,7 @@ def test_profundidade_soma_redis_poison_e_arquivos(monkeypatch, tmp_path):
             "bq_dlq_poison:proj.ds.b": [_item_dlq()],
         }
     )
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     dlq_dir = tmp_path / "bq_dlq"
     dlq_dir.mkdir()
@@ -751,11 +743,11 @@ def test_profundidade_soma_redis_poison_e_arquivos(monkeypatch, tmp_path):
     assert profundidade["total"] == 4
 
 
-def test_profundidade_zero_com_dlq_vazia(monkeypatch, tmp_path):
+def test_profundidade_zero_com_dlq_vazia(monkeypatch, tmp_path, app_context):
     module = _carregar_bigquery(
         monkeypatch, "bq_profundidade_zero", DATA_DIR=str(tmp_path)
     )
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: _RedisFalso())
+    app_context.redis_sync = _RedisFalso()
     assert module.get_dlq_depth()["total"] == 0
 
 
@@ -941,7 +933,7 @@ def test_flush_de_encerramento_usa_teto_mais_curto(monkeypatch):
     assert recebidos == [{"timeout": 2.0}]
 
 
-def test_falha_ao_mover_para_poison_nao_vira_laco_infinito(monkeypatch):
+def test_falha_ao_mover_para_poison_nao_vira_laco_infinito(monkeypatch, app_context):
     """Item que não sai da cabeça da lista prenderia a thread para sempre.
 
     O laço relê a cabeça a cada iteração: sem tratar a remoção que falha, o
@@ -951,7 +943,7 @@ def test_falha_ao_mover_para_poison_nao_vira_laco_infinito(monkeypatch):
     module = _carregar_bigquery(monkeypatch, "bq_poison_travado")
     _espionar_bigquery(monkeypatch, module, erro=BadRequest("schema"))
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq(), _item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
     monkeypatch.setattr(
         module,
         "_mover_para_poison",
@@ -964,12 +956,12 @@ def test_falha_ao_mover_para_poison_nao_vira_laco_infinito(monkeypatch):
     assert len(redis.listas["bq_dlq:proj.ds.tbl"]) == 2, "o item foi perdido"
 
 
-def test_item_sem_payload_e_descartado_sem_travar(monkeypatch):
+def test_item_sem_payload_e_descartado_sem_travar(monkeypatch, app_context):
     """Registro vazio não tem o que reprocessar, mas não pode bloquear a fila."""
     module = _carregar_bigquery(monkeypatch, "bq_payload_vazio")
     chamadas = _espionar_bigquery(monkeypatch, module)
     redis = _RedisFalso({"bq_dlq:proj.ds.tbl": [_item_dlq(payload=[]), _item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module._replay_dlq_redis(limite=10)
 
@@ -1057,9 +1049,11 @@ def test_arquivo_de_poison_nao_e_reprocessado(monkeypatch, tmp_path):
 def test_poison_em_arquivo_conta_como_poison_na_profundidade(monkeypatch, tmp_path):
     """`check_bigquery_dlq` usa a distinção para dizer se precisa de gente."""
     module = _carregar_bigquery(
-        monkeypatch, "bq_profundidade_poison_arquivo", DATA_DIR=str(tmp_path)
+        monkeypatch,
+        "bq_profundidade_poison_arquivo",
+        DATA_DIR=str(tmp_path),
+        REDIS_URL=None,
     )
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: None)
 
     dlq_dir = tmp_path / "bq_dlq"
     dlq_dir.mkdir()
@@ -1215,11 +1209,11 @@ def test_metricas_nao_penduram_quando_o_buffer_esta_travado(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_inspecao_de_poison_nao_consome_a_fila(monkeypatch):
+def test_inspecao_de_poison_nao_consome_a_fila(monkeypatch, app_context):
     """É a operação que vem antes de decidir; não pode alterar nada."""
     module = _carregar_bigquery(monkeypatch, "bq_poison_inspeciona")
     redis = _RedisFalso({"bq_dlq_poison:proj.ds.tbl": [_item_dlq(), _item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resultado = module.inspecionar_poison()
 
@@ -1227,7 +1221,7 @@ def test_inspecao_de_poison_nao_consome_a_fila(monkeypatch):
     assert len(redis.listas["bq_dlq_poison:proj.ds.tbl"]) == 2, "a inspeção consumiu"
 
 
-def test_inspecao_omite_o_payload_por_padrao(monkeypatch):
+def test_inspecao_omite_o_payload_por_padrao(monkeypatch, app_context):
     """O payload carrega telefone, endereço e coordenada.
 
     A saída do CLI vai para o terminal do operador e, com frequência, para o
@@ -1245,7 +1239,7 @@ def test_inspecao_omite_o_payload_por_padrao(monkeypatch):
         }
     )
     redis = _RedisFalso({"bq_dlq_poison:proj.ds.tbl": [item]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resultado = module.inspecionar_poison()
     primeiro = resultado["itens"][0]
@@ -1258,21 +1252,21 @@ def test_inspecao_omite_o_payload_por_padrao(monkeypatch):
     assert primeiro["linhas"] == 1
 
 
-def test_inspecao_inclui_o_payload_sob_pedido_explicito(monkeypatch):
+def test_inspecao_inclui_o_payload_sob_pedido_explicito(monkeypatch, app_context):
     module = _carregar_bigquery(monkeypatch, "bq_poison_com_payload")
     redis = _RedisFalso({"bq_dlq_poison:proj.ds.tbl": [_item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resultado = module.inspecionar_poison(incluir_payload=True)
 
     assert resultado["itens"][0]["payload"] == [{"a": 1}]
 
 
-def test_reenfileirar_devolve_o_poison_para_a_dlq(monkeypatch):
+def test_reenfileirar_devolve_o_poison_para_a_dlq(monkeypatch, app_context):
     """O critério do CHATR-126 aplicado ao poison: existe caminho de volta."""
     module = _carregar_bigquery(monkeypatch, "bq_poison_requeue")
     redis = _RedisFalso({"bq_dlq_poison:proj.ds.tbl": [_item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module.reenfileirar_poison(limite=10)
 
@@ -1281,7 +1275,7 @@ def test_reenfileirar_devolve_o_poison_para_a_dlq(monkeypatch):
     assert redis.listas["bq_dlq:proj.ds.tbl"] == [_item_dlq()]
 
 
-def test_reenfileirar_para_dlq_cheia_registra_o_descarte(monkeypatch):
+def test_reenfileirar_para_dlq_cheia_registra_o_descarte(monkeypatch, app_context):
     """A volta do poison pode custar o item mais antigo da DLQ de destino.
 
     A DLQ segue recebendo enquanto o operador reenfileira: devolver para uma
@@ -1298,7 +1292,7 @@ def test_reenfileirar_para_dlq_cheia_registra_o_descarte(monkeypatch):
             "bq_dlq_poison:proj.ds.tbl": [_item_dlq(payload=[{"volta": True}])],
         }
     )
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
     criticos = []
     monkeypatch.setattr(
         module.logger, "critical", lambda msg, *_a, **_k: criticos.append(msg)
@@ -1317,11 +1311,11 @@ def test_reenfileirar_para_dlq_cheia_registra_o_descarte(monkeypatch):
     assert module.get_bigquery_write_metrics()["dlq_items_dropped"] == 1
 
 
-def test_reenfileirar_nao_perde_item_com_entrada_ilegivel(monkeypatch):
+def test_reenfileirar_nao_perde_item_com_entrada_ilegivel(monkeypatch, app_context):
     """Sem tabela de destino não há para onde voltar — fica, não some."""
     module = _carregar_bigquery(monkeypatch, "bq_poison_requeue_ilegivel")
     redis = _RedisFalso({"bq_dlq_poison:proj.ds.tbl": ["{quebrado}"]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     resumo = module.reenfileirar_poison(limite=10)
 
@@ -1332,9 +1326,11 @@ def test_reenfileirar_nao_perde_item_com_entrada_ilegivel(monkeypatch):
 
 def test_reenfileirar_poison_em_arquivo(monkeypatch, tmp_path):
     module = _carregar_bigquery(
-        monkeypatch, "bq_poison_requeue_arquivo", DATA_DIR=str(tmp_path)
+        monkeypatch,
+        "bq_poison_requeue_arquivo",
+        DATA_DIR=str(tmp_path),
+        REDIS_URL=None,
     )
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: None)
 
     dlq_dir = tmp_path / "bq_dlq"
     dlq_dir.mkdir()
@@ -1349,11 +1345,11 @@ def test_reenfileirar_poison_em_arquivo(monkeypatch, tmp_path):
     assert _item_dlq() in devolvido.read_text(encoding="utf-8")
 
 
-def test_descartar_poison_apaga_e_registra(monkeypatch):
+def test_descartar_poison_apaga_e_registra(monkeypatch, app_context):
     """O TTL faz o mesmo em silêncio; aqui a perda é decidida e fica no log."""
     module = _carregar_bigquery(monkeypatch, "bq_poison_purge")
     redis = _RedisFalso({"bq_dlq_poison:proj.ds.tbl": [_item_dlq(), _item_dlq()]})
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     criticos = []
     monkeypatch.setattr(
@@ -1367,14 +1363,16 @@ def test_descartar_poison_apaga_e_registra(monkeypatch):
     assert any("DESCARTADOS" in msg for msg in criticos)
 
 
-def test_profundidade_reporta_tabela_e_prazo_do_poison(monkeypatch, tmp_path):
+def test_profundidade_reporta_tabela_e_prazo_do_poison(
+    monkeypatch, tmp_path, app_context
+):
     """Sem prazo, o operador só descobre o TTL quando ele já venceu."""
     module = _carregar_bigquery(
         monkeypatch, "bq_poison_prazo", DATA_DIR=str(tmp_path), REDIS_URL=None
     )
     redis = _RedisFalso({"bq_dlq_poison:proj.ds.tbl": [_item_dlq()]})
     redis.ttls["bq_dlq_poison:proj.ds.tbl"] = 540000
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: redis)
+    app_context.redis_sync = redis
 
     profundidade = module.get_dlq_depth()
 

@@ -155,17 +155,13 @@ class _ClienteBQ:
         return Job()
 
 
-def _montar(monkeypatch, alias, cliente=None, redis=None, **env_extra):
+def _montar(monkeypatch, app_context, alias, cliente=None, redis=None, **env_extra):
     """Carrega o módulo já com client do BigQuery e Redis substituídos."""
     module = _load_bigquery_module(monkeypatch, alias, **env_extra)
     cliente = cliente if cliente is not None else _ClienteBQ()
     redis = redis if redis is not None else _RedisFalso()
     monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
-
-    async def _redis_falso():
-        return redis
-
-    monkeypatch.setattr(module, "get_async_redis_client", _redis_falso)
+    app_context.redis_async = redis
     return module, cliente, redis
 
 
@@ -175,8 +171,8 @@ def _montar(monkeypatch, alias, cliente=None, redis=None, **env_extra):
 
 
 @pytest.mark.asyncio
-async def test_miss_executa_a_query_e_grava_no_cache(monkeypatch):
-    module, cliente, redis = _montar(monkeypatch, "bq_cache_miss")
+async def test_miss_executa_a_query_e_grava_no_cache(monkeypatch, app_context):
+    module, cliente, redis = _montar(monkeypatch, app_context, "bq_cache_miss")
 
     linhas = await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
 
@@ -186,9 +182,9 @@ async def test_miss_executa_a_query_e_grava_no_cache(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_hit_devolve_do_cache_sem_tocar_no_bigquery(monkeypatch):
+async def test_hit_devolve_do_cache_sem_tocar_no_bigquery(monkeypatch, app_context):
     """O ponto da história: consulta repetida não vira chamada ao BigQuery."""
-    module, cliente, _redis = _montar(monkeypatch, "bq_cache_hit")
+    module, cliente, _redis = _montar(monkeypatch, app_context, "bq_cache_hit")
 
     primeira = await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
     segunda = await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
@@ -198,9 +194,9 @@ async def test_hit_devolve_do_cache_sem_tocar_no_bigquery(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_ttl_zero_nao_le_nem_grava(monkeypatch):
+async def test_ttl_zero_nao_le_nem_grava(monkeypatch, app_context):
     """Bypass tem de ser bypass dos dois lados, não só da leitura."""
-    module, cliente, redis = _montar(monkeypatch, "bq_cache_bypass")
+    module, cliente, redis = _montar(monkeypatch, app_context, "bq_cache_bypass")
 
     await module.get_bigquery_result("select 1", cache_ttl_seconds=0)
     await module.get_bigquery_result("select 1", cache_ttl_seconds=0)
@@ -211,10 +207,10 @@ async def test_ttl_zero_nao_le_nem_grava(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_redis_fora_do_ar_degrada_para_o_bigquery(monkeypatch):
+async def test_redis_fora_do_ar_degrada_para_o_bigquery(monkeypatch, app_context):
     """Cache é otimização: sem ele a resposta ainda tem de sair."""
     module, cliente, _ = _montar(
-        monkeypatch, "bq_cache_redis_off", redis=_RedisQuebrado()
+        monkeypatch, app_context, "bq_cache_redis_off", redis=_RedisQuebrado()
     )
 
     linhas = await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
@@ -405,7 +401,7 @@ def test_lista_nao_colide_com_valor_unico_que_contem_virgula(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_mudanca_no_sql_invalida_a_entrada_sozinha(monkeypatch):
+async def test_mudanca_no_sql_invalida_a_entrada_sozinha(monkeypatch, app_context):
     """A chave versiona o SQL: deploy que muda a query não serve dado velho.
 
     Antes o texto do SQL não entrava na chave semântica, e a consequência era
@@ -413,7 +409,7 @@ async def test_mudanca_no_sql_invalida_a_entrada_sozinha(monkeypatch):
     em `k8s/` nem nos workflows. Na prática, mudar uma coluna significava
     servir o formato antigo por até uma hora.
     """
-    module, cliente, _ = _montar(monkeypatch, "bq_cache_chave_versionada")
+    module, cliente, _ = _montar(monkeypatch, app_context, "bq_cache_chave_versionada")
 
     partes = {"cache_namespace": "equipments", "cache_key_parts": {"plus8": "X"}}
     await module.get_bigquery_result("select 1", cache_ttl_seconds=120, **partes)
@@ -425,14 +421,16 @@ async def test_mudanca_no_sql_invalida_a_entrada_sozinha(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_mesmo_sql_continua_compartilhando_a_entrada(monkeypatch):
+async def test_mesmo_sql_continua_compartilhando_a_entrada(monkeypatch, app_context):
     """O outro lado: versionar o SQL não pode custar o acerto de cache normal.
 
     Duas chamadas iguais têm de continuar sendo uma query só — se o
     fingerprint variasse entre chamadas (por espaço em branco, por exemplo), o
     cache pararia de acertar e a mudança teria trocado um problema por outro.
     """
-    module, cliente, _ = _montar(monkeypatch, "bq_cache_chave_versionada_estavel")
+    module, cliente, _ = _montar(
+        monkeypatch, app_context, "bq_cache_chave_versionada_estavel"
+    )
 
     partes = {"cache_namespace": "equipments", "cache_key_parts": {"plus8": "X"}}
     for _ in range(3):
@@ -465,7 +463,7 @@ def test_namespace_sem_partes_nao_vira_slot_global(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_tabela_ausente_nao_e_cacheada(monkeypatch):
+async def test_tabela_ausente_nao_e_cacheada(monkeypatch, app_context):
     """`[]` de tabela ausente não pode congelar por uma hora.
 
     A falha costuma ser transitória; cachear o vazio transformaria um incidente
@@ -480,11 +478,7 @@ async def test_tabela_ausente_nao_e_cacheada(monkeypatch):
     cliente = _ClienteBQ(erro=NotFoundFalso("tabela sumiu"))
     redis = _RedisFalso()
     monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
-
-    async def _redis_falso():
-        return redis
-
-    monkeypatch.setattr(module, "get_async_redis_client", _redis_falso)
+    app_context.redis_async = redis
 
     linhas = await module.get_bigquery_result("select 1", cache_ttl_seconds=3600)
 
@@ -493,7 +487,9 @@ async def test_tabela_ausente_nao_e_cacheada(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_tabela_ausente_e_reconsultada_na_chamada_seguinte(monkeypatch):
+async def test_tabela_ausente_e_reconsultada_na_chamada_seguinte(
+    monkeypatch, app_context
+):
     """Como nada foi cacheado, a recuperação é imediata."""
     module = _load_bigquery_module(monkeypatch, "bq_cache_notfound_retry")
 
@@ -502,11 +498,7 @@ async def test_tabela_ausente_e_reconsultada_na_chamada_seguinte(monkeypatch):
 
     monkeypatch.setattr(module, "NotFound", NotFoundFalso)
     redis = _RedisFalso()
-
-    async def _redis_falso():
-        return redis
-
-    monkeypatch.setattr(module, "get_async_redis_client", _redis_falso)
+    app_context.redis_async = redis
 
     quebrado = _ClienteBQ(erro=NotFoundFalso("tabela sumiu"))
     monkeypatch.setattr(module, "get_bigquery_client", lambda: quebrado)
@@ -522,10 +514,13 @@ async def test_tabela_ausente_e_reconsultada_na_chamada_seguinte(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_zero_linhas_legitimo_continua_sendo_cacheado(monkeypatch):
+async def test_zero_linhas_legitimo_continua_sendo_cacheado(monkeypatch, app_context):
     """Vazio de verdade é resultado válido — e é o que mais compensa cachear."""
     module, cliente, redis = _montar(
-        monkeypatch, "bq_cache_vazio_legitimo", cliente=_ClienteBQ(linhas=[])
+        monkeypatch,
+        app_context,
+        "bq_cache_vazio_legitimo",
+        cliente=_ClienteBQ(linhas=[]),
     )
 
     assert await module.get_bigquery_result("select 1", cache_ttl_seconds=3600) == []
@@ -539,10 +534,15 @@ async def test_zero_linhas_legitimo_continua_sendo_cacheado(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chamadas_concorrentes_na_mesma_chave_viram_uma_query(monkeypatch):
+async def test_chamadas_concorrentes_na_mesma_chave_viram_uma_query(
+    monkeypatch, app_context
+):
     """Estouro de cache: 10 requisições simultâneas, uma ida ao BigQuery."""
     module, cliente, _ = _montar(
-        monkeypatch, "bq_cache_single_flight", cliente=_ClienteBQ(delay=0.1)
+        monkeypatch,
+        app_context,
+        "bq_cache_single_flight",
+        cliente=_ClienteBQ(delay=0.1),
     )
 
     resultados = await asyncio.gather(
@@ -557,10 +557,13 @@ async def test_chamadas_concorrentes_na_mesma_chave_viram_uma_query(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_chaves_diferentes_nao_se_bloqueiam(monkeypatch):
+async def test_chaves_diferentes_nao_se_bloqueiam(monkeypatch, app_context):
     """O lock é por chave: consultas distintas seguem em paralelo."""
     module, cliente, _ = _montar(
-        monkeypatch, "bq_cache_single_flight_chaves", cliente=_ClienteBQ(delay=0.1)
+        monkeypatch,
+        app_context,
+        "bq_cache_single_flight_chaves",
+        cliente=_ClienteBQ(delay=0.1),
     )
 
     await asyncio.gather(
@@ -574,7 +577,7 @@ async def test_chaves_diferentes_nao_se_bloqueiam(monkeypatch):
 @pytest.mark.asyncio
 async def test_locks_sao_liberados_apos_uso(monkeypatch, app_context):
     """Sem limpeza, o dicionário de locks cresceria sem limite."""
-    module, _cliente, _ = _montar(monkeypatch, "bq_cache_locks_limpos")
+    module, _cliente, _ = _montar(monkeypatch, app_context, "bq_cache_locks_limpos")
 
     await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
 
@@ -595,7 +598,9 @@ async def test_trocar_o_contexto_com_a_chamada_em_voo_nao_deixa_lock_para_tras(
     """
     from src.context import AppContext, get_app_context, set_app_context
 
-    module, _cliente, _ = _montar(monkeypatch, "bq_cache_troca_de_contexto")
+    module, _cliente, _ = _montar(
+        monkeypatch, app_context, "bq_cache_troca_de_contexto"
+    )
     novo = AppContext()
 
     async with module._single_flight("chave"):
@@ -614,6 +619,7 @@ async def test_lock_liberado_mesmo_quando_a_query_falha(monkeypatch, app_context
     """Exceção não pode deixar a chave travada para sempre."""
     module, _c, _r = _montar(
         monkeypatch,
+        app_context,
         "bq_cache_lock_excecao",
         cliente=_ClienteBQ(erro=RuntimeError("boom")),
     )
@@ -625,9 +631,9 @@ async def test_lock_liberado_mesmo_quando_a_query_falha(monkeypatch, app_context
 
 
 @pytest.mark.asyncio
-async def test_ttl_gravado_tem_jitter_para_baixo(monkeypatch):
+async def test_ttl_gravado_tem_jitter_para_baixo(monkeypatch, app_context):
     """Jitter desincroniza expirações; nunca serve dado mais velho que o TTL."""
-    module, _cliente, redis = _montar(monkeypatch, "bq_cache_jitter")
+    module, _cliente, redis = _montar(monkeypatch, app_context, "bq_cache_jitter")
 
     for i in range(30):
         await module.get_bigquery_result(f"select {i}", cache_ttl_seconds=1000)
@@ -651,7 +657,7 @@ def test_jitter_preserva_ttls_muito_curtos(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_hit_e_miss_devolvem_estruturas_identicas(monkeypatch):
+async def test_hit_e_miss_devolvem_estruturas_identicas(monkeypatch, app_context):
     """A resposta não pode mudar de forma conforme o estado do cache.
 
     Miss devolve objetos Python; hit devolve o que voltou do JSON. Se a
@@ -673,7 +679,10 @@ async def test_hit_e_miss_devolvem_estruturas_identicas(monkeypatch):
         }
     )
     module, cliente, _ = _montar(
-        monkeypatch, "bq_cache_normalizacao", cliente=_ClienteBQ(linhas=[linha])
+        monkeypatch,
+        app_context,
+        "bq_cache_normalizacao",
+        cliente=_ClienteBQ(linhas=[linha]),
     )
 
     no_miss = await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
@@ -767,7 +776,7 @@ async def test_falha_ao_criar_o_cliente_redis_nao_derruba_a_query(
 
 
 @pytest.mark.asyncio
-async def test_valor_em_bytes_vindo_do_redis_e_decodificado(monkeypatch):
+async def test_valor_em_bytes_vindo_do_redis_e_decodificado(monkeypatch, app_context):
     """Defesa contra cliente sem `decode_responses`: bytes têm de virar dict."""
 
     class RedisBytes(_RedisFalso):
@@ -775,7 +784,9 @@ async def test_valor_em_bytes_vindo_do_redis_e_decodificado(monkeypatch):
             valor = await super().get(key)
             return valor.encode("utf-8") if isinstance(valor, str) else valor
 
-    module, cliente, _ = _montar(monkeypatch, "bq_cache_bytes", redis=RedisBytes())
+    module, cliente, _ = _montar(
+        monkeypatch, app_context, "bq_cache_bytes", redis=RedisBytes()
+    )
 
     primeira = await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
     segunda = await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
@@ -800,10 +811,12 @@ async def test_valor_em_bytes_vindo_do_redis_e_decodificado(monkeypatch):
     ["isto-nao-e-json", "", "{truncado", b"\xff\xfe nao e utf-8"],
     ids=["texto", "vazio", "json-truncado", "bytes-invalidos"],
 )
-async def test_valor_corrompido_e_miss_e_nao_indisponibilidade(monkeypatch, lixo):
+async def test_valor_corrompido_e_miss_e_nao_indisponibilidade(
+    monkeypatch, lixo, app_context
+):
     """A query roda e sobrescreve o lixo, em vez de conviver com ele até o TTL."""
     redis = _RedisFalso()
-    module, cliente, _ = _montar(monkeypatch, "bq_cache_lixo", redis=redis)
+    module, cliente, _ = _montar(monkeypatch, app_context, "bq_cache_lixo", redis=redis)
     chave = module._generate_cache_key("select 1", None, None, None)
     redis.store[chave] = lixo
 
@@ -817,7 +830,9 @@ async def test_valor_corrompido_e_miss_e_nao_indisponibilidade(monkeypatch, lixo
 
 
 @pytest.mark.asyncio
-async def test_chave_corrompida_nao_repete_query_na_proxima_chamada(monkeypatch):
+async def test_chave_corrompida_nao_repete_query_na_proxima_chamada(
+    monkeypatch, app_context
+):
     """A consequência que motivou a correção, medida em número de queries.
 
     Tratado como indisponibilidade, o lixo nunca era sobrescrito e cada
@@ -825,7 +840,9 @@ async def test_chave_corrompida_nao_repete_query_na_proxima_chamada(monkeypatch)
     uma só.
     """
     redis = _RedisFalso()
-    module, cliente, _ = _montar(monkeypatch, "bq_cache_lixo_persist", redis=redis)
+    module, cliente, _ = _montar(
+        monkeypatch, app_context, "bq_cache_lixo_persist", redis=redis
+    )
     redis.store[module._generate_cache_key("select 1", None, None, None)] = "{"
 
     await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
@@ -835,10 +852,14 @@ async def test_chave_corrompida_nao_repete_query_na_proxima_chamada(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_valor_corrompido_aparece_no_span_como_corrupcao(monkeypatch):
+async def test_valor_corrompido_aparece_no_span_como_corrupcao(
+    monkeypatch, app_context
+):
     """Diagnóstico: lixo no cache não pode se disfarçar de erro de leitura."""
     redis = _RedisFalso()
-    module, _cliente, _ = _montar(monkeypatch, "bq_cache_lixo_span", redis=redis)
+    module, _cliente, _ = _montar(
+        monkeypatch, app_context, "bq_cache_lixo_span", redis=redis
+    )
     redis.store[module._generate_cache_key("select 1", None, None, None)] = "nao-json"
     tracer = _TracerFalso()
     monkeypatch.setattr(module, "get_tracer", lambda: tracer)
@@ -901,13 +922,13 @@ class _TracerFalso:
 
 
 @pytest.mark.asyncio
-async def test_span_registra_acerto_e_erro_de_cache(monkeypatch):
+async def test_span_registra_acerto_e_erro_de_cache(monkeypatch, app_context):
     """Sem atributo de hit/miss não dá para medir a redução que a história pede.
 
     A ausência de span de query já indica economia, mas não distingue "cache
     funcionando" de "cache quebrado sem ninguém perceber".
     """
-    module, _cliente, _redis = _montar(monkeypatch, "bq_cache_span")
+    module, _cliente, _redis = _montar(monkeypatch, app_context, "bq_cache_span")
     tracer = _TracerFalso()
     monkeypatch.setattr(module, "get_tracer", lambda: tracer)
 
@@ -922,7 +943,9 @@ async def test_span_registra_acerto_e_erro_de_cache(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_span_registra_que_o_resultado_degradado_nao_foi_cacheado(monkeypatch):
+async def test_span_registra_que_o_resultado_degradado_nao_foi_cacheado(
+    monkeypatch, app_context
+):
     module = _load_bigquery_module(monkeypatch, "bq_cache_span_degradado")
 
     class NotFoundFalso(Exception):
@@ -933,10 +956,7 @@ async def test_span_registra_que_o_resultado_degradado_nao_foi_cacheado(monkeypa
         module, "get_bigquery_client", lambda: _ClienteBQ(erro=NotFoundFalso("x"))
     )
 
-    async def _redis_falso():
-        return _RedisFalso()
-
-    monkeypatch.setattr(module, "get_async_redis_client", _redis_falso)
+    app_context.redis_async = _RedisFalso()
     tracer = _TracerFalso()
     monkeypatch.setattr(module, "get_tracer", lambda: tracer)
 
@@ -947,14 +967,14 @@ async def test_span_registra_que_o_resultado_degradado_nao_foi_cacheado(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_span_identifica_o_tipo_de_chamada_da_leitura(monkeypatch):
+async def test_span_identifica_o_tipo_de_chamada_da_leitura(monkeypatch, app_context):
     """Sem isso não sai p50/p95 por tipo de chamada — só um agregado inútil.
 
     As escritas se agrupam por `bigquery.table_id`; a leitura só tinha
     `query_length` e `page_size`. `cache_namespace` já carrega o nome
     semântico da consulta, e é ele que vira a dimensão do gráfico.
     """
-    module, _cliente, _redis = _montar(monkeypatch, "bq_cache_call_type")
+    module, _cliente, _redis = _montar(monkeypatch, app_context, "bq_cache_call_type")
     tracer = _TracerFalso()
     monkeypatch.setattr(module, "get_tracer", lambda: tracer)
 
@@ -967,9 +987,13 @@ async def test_span_identifica_o_tipo_de_chamada_da_leitura(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_span_marca_leitura_sem_namespace_como_unspecified(monkeypatch):
+async def test_span_marca_leitura_sem_namespace_como_unspecified(
+    monkeypatch, app_context
+):
     """Bucket explícito: no painel, chamada sem namespace tem de aparecer, não sumir."""
-    module, _cliente, _redis = _montar(monkeypatch, "bq_cache_call_type_sem_ns")
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_cache_call_type_sem_ns"
+    )
     tracer = _TracerFalso()
     monkeypatch.setattr(module, "get_tracer", lambda: tracer)
 
@@ -980,14 +1004,14 @@ async def test_span_marca_leitura_sem_namespace_como_unspecified(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_span_de_query_e_filho_do_span_de_leitura(monkeypatch):
+async def test_span_de_query_e_filho_do_span_de_leitura(monkeypatch, app_context):
     """A query roda no executor, que não copia contextvars — o span perdia o pai.
 
     Sem a cópia de contexto, `bigquery.query` vira raiz de trace própria: os
     spans existem e têm duração, mas não há como ir da tool lenta até a query
     que a segurou.
     """
-    module, _cliente, _redis = _montar(monkeypatch, "bq_cache_span_pai")
+    module, _cliente, _redis = _montar(monkeypatch, app_context, "bq_cache_span_pai")
 
     marcador = contextvars.ContextVar("marcador_de_trace", default="sem-pai")
     visto = {}
@@ -1007,9 +1031,11 @@ async def test_span_de_query_e_filho_do_span_de_leitura(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_span_registra_falha_do_redis(monkeypatch):
+async def test_span_registra_falha_do_redis(monkeypatch, app_context):
     """Cache inoperante tem de aparecer no span, não só num warning de log."""
-    module, _c, _r = _montar(monkeypatch, "bq_cache_span_erro", redis=_RedisQuebrado())
+    module, _c, _r = _montar(
+        monkeypatch, app_context, "bq_cache_span_erro", redis=_RedisQuebrado()
+    )
     tracer = _TracerFalso()
     monkeypatch.setattr(module, "get_tracer", lambda: tracer)
 
@@ -1022,7 +1048,9 @@ async def test_span_registra_falha_do_redis(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_redis_que_le_mas_recusa_gravar_nao_derruba_a_consulta(monkeypatch):
+async def test_redis_que_le_mas_recusa_gravar_nao_derruba_a_consulta(
+    monkeypatch, app_context
+):
     """Cenário do `noeviction` sob pressão: leitura funciona, escrita é recusada.
 
     Um Redis cheio com `maxmemory-policy noeviction` responde `GET` normalmente
@@ -1034,7 +1062,9 @@ async def test_redis_que_le_mas_recusa_gravar_nao_derruba_a_consulta(monkeypatch
         async def setex(self, *_args):
             raise MemoryError("OOM command not allowed when used memory > 'maxmemory'")
 
-    module, cliente, _ = _montar(monkeypatch, "bq_cache_oom", redis=RedisCheio())
+    module, cliente, _ = _montar(
+        monkeypatch, app_context, "bq_cache_oom", redis=RedisCheio()
+    )
     tracer = _TracerFalso()
     monkeypatch.setattr(module, "get_tracer", lambda: tracer)
 
@@ -1048,7 +1078,7 @@ async def test_redis_que_le_mas_recusa_gravar_nao_derruba_a_consulta(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_falha_na_leitura_nao_tenta_gravar(monkeypatch):
+async def test_falha_na_leitura_nao_tenta_gravar(monkeypatch, app_context):
     """Redis mudo custa um timeout de socket por operação.
 
     Se a leitura acabou de estourar, a gravação vai estourar igual — e o
@@ -1068,7 +1098,7 @@ async def test_falha_na_leitura_nao_tenta_gravar(monkeypatch):
             raise TimeoutError("sem resposta")
 
     module, cliente, _ = _montar(
-        monkeypatch, "bq_cache_sem_escrita_apos_erro", redis=RedisMudo()
+        monkeypatch, app_context, "bq_cache_sem_escrita_apos_erro", redis=RedisMudo()
     )
 
     linhas = await module.get_bigquery_result("select 1", cache_ttl_seconds=120)

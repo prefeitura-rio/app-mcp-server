@@ -221,7 +221,7 @@ def test_sem_redis_url_o_cliente_sincrono_fica_none(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_falha_do_redis_cai_para_o_arquivo(monkeypatch, tmp_path):
+def test_falha_do_redis_cai_para_o_arquivo(monkeypatch, tmp_path, app_context):
     """Sem teto no socket esta linha nunca era alcançada: a chamada não voltava."""
     module = _load_bigquery_module(
         monkeypatch,
@@ -237,7 +237,7 @@ def test_falha_do_redis_cai_para_o_arquivo(monkeypatch, tmp_path):
 
         return types.SimpleNamespace(pipeline=lambda: _PipelineQueTrava([]))
 
-    monkeypatch.setattr(module, "_get_sync_redis_client", _redis_que_falha)
+    app_context.redis_sync = _redis_que_falha()
 
     module._persist_to_dlq("proj.ds.tbl", [{"a": 1}], "erro de escrita")
 
@@ -249,7 +249,7 @@ def test_falha_do_redis_cai_para_o_arquivo(monkeypatch, tmp_path):
     assert registro["error"] == "erro de escrita"
 
 
-def test_redis_disponivel_nao_escreve_arquivo(monkeypatch, tmp_path):
+def test_redis_disponivel_nao_escreve_arquivo(monkeypatch, tmp_path, app_context):
     """O arquivo é fallback, não cópia: com Redis de pé, nada em disco."""
     module = _load_bigquery_module(
         monkeypatch,
@@ -258,7 +258,7 @@ def test_redis_disponivel_nao_escreve_arquivo(monkeypatch, tmp_path):
         DATA_DIR=str(tmp_path),
     )
     comandos = []
-    monkeypatch.setattr(module, "_get_sync_redis_client", lambda: _redis_fake(comandos))
+    app_context.redis_sync = _redis_fake(comandos)
 
     module._persist_to_dlq("proj.ds.tbl", [{"a": 1}], "erro de escrita")
 

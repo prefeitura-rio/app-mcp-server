@@ -134,8 +134,8 @@ async def test_rmi_oauth2_token_manager_and_helpers(monkeypatch, app_context):
     assert app_context.token_manager is gerenciador
     assert len(fake_client.calls) == 1
 
-    monkeypatch.setattr(
-        module, "get_rmi_access_token", lambda: asyncio.sleep(0, result="abc")
+    app_context.token_manager = types.SimpleNamespace(
+        get_access_token=lambda: asyncio.sleep(0, result="abc")
     )
     assert await module.get_authorization_header() == "Bearer abc"
     assert module.is_oauth2_configured() is True
