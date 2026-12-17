@@ -31,7 +31,7 @@ Alternativa descartada: **mover o buffer para o Redis**. Daria durabilidade tamb
 
 O teto de tempo por chamada fecha o outro lado do mesmo risco: sem ele, `insert_rows_json` herda o default do transporte e pode não voltar — pendurando o handler de sinal até o Kubernetes mandar SIGKILL, que é justamente a perda que a DLQ existiria para evitar.
 
-Pelo mesmo motivo, o lock do buffer é adquirido com prazo (`_BUFFER_LOCK_TIMEOUT_SECONDS`), nunca indefinidamente: o flush final roda na thread principal, dentro do handler de sinal, e um `acquire()` sem teto ali converteria contenção momentânea em pod que não termina.
+Pelo mesmo motivo, o lock do buffer é adquirido com prazo (`BUFFER_LOCK_TIMEOUT_SECONDS`), nunca indefinidamente: o flush final roda na thread principal, dentro do handler de sinal, e um `acquire()` sem teto ali converteria contenção momentânea em pod que não termina.
 
 ### D3 — Reprocessamento automático **e** manual
 
@@ -108,7 +108,7 @@ o bloco nunca propaga exceção: ele é informativo e não pode ser a razão de 
 rota de diagnóstico falhar.
 
 A leitura roda na event loop, e é isso que obriga o lock do buffer a ter prazo
-próprio (`_METRICS_LOCK_TIMEOUT_SECONDS`, 250ms, contra os 5s do resto do
+próprio (`METRICS_LOCK_TIMEOUT_SECONDS`, 250ms, contra os 5s do resto do
 módulo). O buffer nunca é segurado durante I/O, então a seção crítica é só CPU;
 o teto curto garante que a rota não segure a event loop nem no pior caso. Sem o
 lock, `rows_buffered` sai como `null` — e não `0`, que faria concluir que não há
@@ -253,20 +253,20 @@ Faltava um passo entre a D13 (a task de background não pode ser coletada) e a
 D1 (o buffer é drenado no sinal). Entre os dois há uma fila: a escrita é
 submetida ao pool e só entra no buffer quando a thread de fato executa
 `save_*_in_bq`. No encerramento, o que ainda estava nessa fila era cancelado por
-`_shutdown_write_executor` (`cancel_futures=True`) — e some sem deixar nada.
+`_descartar_pool` (`cancel_futures=True`) — e some sem deixar nada.
 
 Não estava no buffer, então o flush final não a alcançava. Nunca chegou a falhar
 no BigQuery, então a DLQ também não a recebia. Era a mesma perda silenciosa,
 agora um passo **depois** de toda a proteção construída aqui.
 
-`_stop_batch_flush_thread` passa a ter três passos, e a ordem é o que faz o
+`BigQueryWriter.stop` (antes `_stop_batch_flush_thread`; CHATR-499) passa a ter três passos, e a ordem é o que faz o
 encerramento não perder linha:
 
 | Passo | O que faz | Se viesse depois |
 |---|---|---|
-| 1. `_drenar_pool_de_escrita` | a fila do executor vira linha no buffer | o flush não veria essas linhas |
-| 2. `flush_bigquery_batch_buffer` | o buffer vira escrita ou DLQ | — |
-| 3. `_shutdown_write_executor` | cancela o que não escoou | cancelaria antes de o dreno rodar |
+| 1. `_drenar_pool` | a fila do executor vira linha no buffer | o flush não veria essas linhas |
+| 2. `flush` | o buffer vira escrita ou DLQ | — |
+| 3. `_descartar_pool` | cancela o que não escoou | cancelaria antes de o dreno rodar |
 
 O prazo (`BIGQUERY_SHUTDOWN_DRAIN_SECONDS`, 3s) é obrigatório pelo mesmo motivo
 do lock com teto da D2: esta função roda na thread principal, dentro do handler

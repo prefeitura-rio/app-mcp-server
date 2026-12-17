@@ -44,11 +44,12 @@ O que NÃO mora aqui
 -------------------
 O caminho de escrita do BigQuery (buffer de lote, thread de flush, executor de
 escrita, handlers de SIGTERM/SIGINT e métricas de escrita) fica de fora de
-propósito. O teardown do lifespan **não roda em SIGTERM** (ver o comentário em
+propósito: o dono dele é o `BigQueryWriter` (`src/utils/bq_writer.py`,
+CHATR-499). O teardown do lifespan **não roda em SIGTERM** (ver o comentário em
 `src/app.py`): a uvicorn restaura o handler original e re-levanta o sinal ao
-sair de `serve()`. O flush de escrita tem encerramento próprio, em
-`src/utils/bigquery.py`, justamente por isso — mover esse bloco para cá
-trocaria um encerramento que funciona por um que não roda (CHATR-146, C1).
+sair de `serve()`. O `BigQueryWriter` tem encerramento próprio justamente por
+isso — mover esse bloco para cá trocaria um encerramento que funciona por um
+que não roda (CHATR-146, C1).
 
 No topo, este módulo só importa a biblioteca padrão e o `loguru`: é importado
 por `checks.py`, `rmi_oauth2.py` e `bigquery.py`, e qualquer dependência de

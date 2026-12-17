@@ -6,8 +6,6 @@ import hashlib
 import inspect
 import random
 import re
-import signal
-import threading
 import uuid
 
 # `time` (o módulo) sob alias porque `datetime.time` (a classe) já ocupa o nome
@@ -34,6 +32,7 @@ from datetime import datetime, date, time
 import pytz
 from src.context import get_app_context
 from src.observability.tracing import get_tracer
+from src.utils.bq_writer import BigQueryWriter, WriterConfig
 from src.utils.executor import run_in_executor_with_context
 from src.utils.log import logger
 from src.utils.error_interceptor import interceptor
@@ -116,347 +115,62 @@ def get_datetime() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Contadores de escrita.
+# Estado de escrita.
 #
-# O critério de aceite do CHATR-118 é que o volume de inserts caia "de forma
-# mensurável" — o que exige medir. Sem isto o ganho do batching é indistinguível
-# de uma regressão silenciosa (buffer que não escoa também reduz inserts).
-# `rows_enqueued / insert_calls` é a taxa de agrupamento efetiva; a diferença
-# entre `rows_enqueued` e `rows_written + rows_dropped_to_dlq` é o que está
-# parado em memória neste instante.
+# Buffer de lote, thread de flush, pool, métricas e handlers de sinal moram no
+# `BigQueryWriter` (`src/utils/bq_writer.py`, CHATR-499). Aqui ficam a instância
+# do processo e as fachadas que o resto do módulo e os chamadores usam.
 # ---------------------------------------------------------------------------
 
-_metrics_lock = threading.Lock()
-_write_metrics = {
-    "rows_enqueued": 0,  # linhas que entraram no buffer
-    "rows_written": 0,  # linhas confirmadas no BigQuery
-    "insert_calls": 0,  # chamadas de insert_rows_json efetivamente feitas
-    "flush_calls": 0,  # execuções do flush (periódico, por tamanho ou shutdown)
-    "rows_to_dlq": 0,  # linhas que caíram na DLQ após esgotar o retry
-    "rows_evicted": 0,  # linhas expulsas do buffer por estouro de teto
-    "rows_replayed": 0,  # linhas devolvidas ao BigQuery a partir da DLQ
-    "dlq_items_dropped": 0,  # itens expulsos da DLQ/poison pelo teto
-}
+
+def _writer_config() -> WriterConfig:
+    """Limites e prazos da escrita, lidos do `env` na carga do módulo."""
+    try:
+        intervalo = float(getattr(env, "BIGQUERY_FLUSH_INTERVAL_SECONDS", 30.0))
+    except (TypeError, ValueError):
+        intervalo = 30.0
+    return WriterConfig(
+        batch_size=int(getattr(env, "BIGQUERY_BATCH_SIZE", 50)),
+        max_buffered_rows=int(getattr(env, "BIGQUERY_BATCH_MAX_BUFFERED_ROWS", 10000)),
+        flush_interval_s=intervalo,
+        max_workers=int(getattr(env, "BIGQUERY_WRITE_MAX_WORKERS", 4)),
+        shutdown_drain_s=float(getattr(env, "BIGQUERY_SHUTDOWN_DRAIN_SECONDS", 3.0)),
+        shutdown_timeout_s=float(
+            getattr(env, "BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS", 5.0)
+        ),
+    )
+
+
+# Atribuída uma única vez, como `_metrics` em `src/observability/metrics.py`. As
+# lambdas resolvem o nome na hora da chamada: as duas funções são definidas mais
+# abaixo, e os testes as substituem no módulo.
+_writer = BigQueryWriter(
+    config=_writer_config(),
+    inserir=lambda *args, **kwargs: insert_rows_json_with_retry_and_dlq(
+        *args, **kwargs
+    ),
+    persistir_dlq=lambda *args: _persist_to_dlq(*args),
+)
+
+
+def get_bigquery_writer() -> BigQueryWriter:
+    """Devolve o `BigQueryWriter` do processo."""
+    return _writer
 
 
 def _bump_metric(name: str, amount: int = 1) -> None:
-    """Incrementa um contador. Chamado de várias threads, por isso o lock."""
-    with _metrics_lock:
-        _write_metrics[name] = _write_metrics.get(name, 0) + amount
+    """Incrementa um contador de escrita do processo."""
+    _writer.bump(name, amount)
 
 
 def get_bigquery_write_metrics() -> dict:
-    """Fotografia dos contadores, incluindo o que ainda está em memória.
-
-    O lock do buffer é adquirido com prazo, como em todo o resto do módulo. A
-    razão aqui é específica: esta função é servida por `/health/detail`, ou
-    seja, roda na event loop. Um `acquire()` sem teto converteria contenção do
-    buffer — que acontece justamente durante um flush lento — em rota de
-    diagnóstico pendurada, e o diagnóstico ficaria indisponível exatamente no
-    momento em que é preciso. Sem o lock, devolvemos o resto dos contadores e
-    sinalizamos a ausência em vez de mentir um zero.
-
-    `taxa_agrupamento` é o critério de aceite do CHATR-118 em um número:
-    quantas linhas, em média, cada chamada de insert levou. Antes do batching
-    valia 1,0 por construção.
-    """
-    with _metrics_lock:
-        snapshot = dict(_write_metrics)
-
-    if _batch_buffer_lock.acquire(timeout=_METRICS_LOCK_TIMEOUT_SECONDS):
-        try:
-            snapshot["rows_buffered"] = sum(
-                len(rows) for rows in _batch_buffer.values()
-            )
-            snapshot["tables_buffered"] = sum(
-                1 for rows in _batch_buffer.values() if rows
-            )
-        finally:
-            _batch_buffer_lock.release()
-    else:
-        # `None` e não `0`: quem lê precisa distinguir "buffer vazio" de "não
-        # deu para medir", sob risco de concluir que não há linha parada.
-        snapshot["rows_buffered"] = None
-        snapshot["tables_buffered"] = None
-
-    chamadas = snapshot.get("insert_calls") or 0
-    snapshot["taxa_agrupamento"] = (
-        round(snapshot.get("rows_written", 0) / chamadas, 2) if chamadas else 0.0
-    )
-    return snapshot
-
-
-def reset_bigquery_write_metrics() -> None:
-    """Zera os contadores. Existe para isolamento entre testes."""
-    with _metrics_lock:
-        for key in _write_metrics:
-            _write_metrics[key] = 0
-
-
-# ---------------------------------------------------------------------------
-# Executor dedicado às escritas.
-#
-# Simétrico ao pool de leitura (ver `_get_read_executor`), e pelo mesmo motivo
-# invertido: `insert_rows_json_with_retry_and_dlq` dorme em `_time.sleep` entre
-# as tentativas, então uma indisponibilidade do BigQuery segura cada thread por
-# até ~1,5s. No executor default do loop — que é o que estas escritas usavam —
-# essas threads são as mesmas de qualquer outra chamada bloqueante do app, e uma
-# rajada de falha de log passava a atrasar coisa que nada tem a ver com log.
-#
-# Pequeno de propósito: escrita de log é assíncrona ao usuário, não precisa de
-# paralelismo alto, e um teto baixo mantém a fila visível em vez de espalhar a
-# espera por todo o pool.
-# ---------------------------------------------------------------------------
-
-_write_executor: ThreadPoolExecutor = None
-_write_executor_lock = threading.Lock()
+    """Fotografia dos contadores de escrita (ver `BigQueryWriter.metrics`)."""
+    return _writer.metrics()
 
 
 def _get_write_executor() -> ThreadPoolExecutor:
-    """Devolve (criando na primeira vez) o pool de threads das escritas."""
-    global _write_executor
-    if _write_executor is not None:
-        return _write_executor
-    with _write_executor_lock:
-        if _write_executor is None:
-            max_workers = int(getattr(env, "BIGQUERY_WRITE_MAX_WORKERS", 4))
-            _write_executor = ThreadPoolExecutor(
-                max_workers=max_workers, thread_name_prefix="bq-write"
-            )
-    return _write_executor
-
-
-def _shutdown_write_executor() -> None:
-    """Encerra o pool no fim do processo, sem esperar escrita pendurada.
-
-    Roda *depois* do flush final: quem chama é `_stop_batch_flush_thread`, que
-    já drenou o buffer de forma síncrona. Aqui só restam threads presas em
-    chamada que não voltou, e esperar por elas atrasaria o encerramento do pod
-    sem salvar nada.
-    """
-    global _write_executor
-    executor, _write_executor = _write_executor, None
-    if executor is not None:
-        executor.shutdown(wait=False, cancel_futures=True)
-
-
-def _drenar_pool_de_escrita(timeout: float) -> None:
-    """Espera, com prazo, o que já foi submetido ao pool chegar ao buffer.
-
-    Roda *antes* do flush final, e é o que fecha a última janela de perda do
-    caminho de escrita. Uma escrita disparada em background é submetida ao pool
-    e só entra no buffer quando a thread de fato executa `save_*_in_bq`. No
-    encerramento, o que ainda estava na fila do executor era cancelado por
-    `_shutdown_write_executor` (`cancel_futures=True`): a linha não estava no
-    buffer, então o flush não a alcançava, e nunca chegou a falhar no BigQuery,
-    então também não ia para a DLQ. Sumia em silêncio — a mesma perda que todo
-    o resto deste módulo existe para eliminar, um passo depois da proteção.
-
-    O prazo é obrigatório e curto. Esta função roda na thread principal, dentro
-    do handler de sinal: esperar sem teto converteria uma escrita pendurada em
-    pod que não termina, e o SIGKILL que viria em seguida levaria junto o buffer
-    inteiro. Quem não escoou dentro do prazo é cancelado logo depois, como já
-    era — o prazo aumenta o que se salva, não garante tudo.
-
-    `shutdown(wait=True)` bloqueia sem opção de teto, por isso a espera vai para
-    uma thread auxiliar e o prazo é aplicado no `Event`. Fechar o pool para
-    novas submissões aqui é justamente o desejado: neste ponto o processo está
-    terminando, e o flush seguinte escreve direto, sem passar pelo executor.
-    """
-    executor = _write_executor
-    if executor is None or timeout <= 0:
-        return
-
-    drenado = threading.Event()
-
-    def _esperar() -> None:
-        try:
-            executor.shutdown(wait=True)
-        except Exception:
-            pass
-        finally:
-            drenado.set()
-
-    threading.Thread(target=_esperar, name="bq-write-drain", daemon=True).start()
-
-    if not drenado.wait(timeout):
-        logger.warning(
-            f"Pool de escrita do BigQuery não escoou em {timeout}s no encerramento; "
-            "as escritas ainda na fila serão canceladas. As que já entraram no "
-            "buffer seguem para o flush final."
-        )
-
-
-# ---------------------------------------------------------------------------
-# Buffer de agrupamento.
-#
-# O lock é adquirido com prazo em vez de indefinidamente. O motivo é o caminho
-# de shutdown: o flush final roda dentro de um handler de sinal, ou seja, na
-# thread principal, entre bytecodes de qualquer coisa que estivesse rodando.
-# Um `acquire()` sem teto ali converteria contenção momentânea em pod que não
-# termina — e o Kubernetes resolveria isso com SIGKILL, que é exatamente o
-# cenário de perda que este trabalho existe para eliminar.
-# ---------------------------------------------------------------------------
-
-_batch_buffer_lock = threading.Lock()
-_batch_buffer: dict = {}
-
-_BUFFER_LOCK_TIMEOUT_SECONDS = 5.0
-
-# Prazo bem mais curto para a leitura de métricas, que roda na event loop
-# (`/health/detail`). O buffer nunca é segurado durante I/O — tanto
-# `enqueue_bigquery_row` quanto `flush_bigquery_batch_buffer` soltam o lock
-# antes de falar com o BigQuery —, então a seção crítica é só CPU e 250ms já é
-# folgado. O que este teto compra é o pior caso: a rota de diagnóstico não
-# segura a event loop por mais que isso, aconteça o que acontecer no buffer.
-_METRICS_LOCK_TIMEOUT_SECONDS = 0.25
-
-# ---------------------------------------------------------------------------
-# Background flush thread — drains the batch buffer periodically so rows are
-# not stranded in memory when volume is too low to hit the batch_size threshold.
-# _start_batch_flush_thread() is called at the bottom of this module, after
-# flush_bigquery_batch_buffer is defined.
-# ---------------------------------------------------------------------------
-
-_flush_thread: threading.Thread | None = None
-_flush_stop_event = threading.Event()
-
-
-def _flush_interval_seconds() -> float:
-    """Intervalo do flush periódico, lido do ambiente a cada início de laço.
-
-    Lido por chamada, e não uma vez em constante de módulo, para que o valor
-    valha também quando o módulo é recarregado com um `env` sintético — é assim
-    que os testes exercitam o laço sem esperar 30 segundos reais.
-    """
-    try:
-        return float(getattr(env, "BIGQUERY_FLUSH_INTERVAL_SECONDS", 30.0))
-    except (TypeError, ValueError):
-        return 30.0
-
-
-def _flush_loop() -> None:
-    """Run in a daemon thread; flushes all pending rows every interval."""
-    while not _flush_stop_event.wait(timeout=_flush_interval_seconds()):
-        try:
-            flush_bigquery_batch_buffer()
-        except Exception:
-            pass  # errors already logged inside flush_bigquery_batch_buffer
-
-
-def _start_batch_flush_thread() -> None:
-    """Start the periodic flush daemon thread (idempotent)."""
-    global _flush_thread
-    if _flush_thread is not None and _flush_thread.is_alive():
-        return
-    _flush_stop_event.clear()
-    _flush_thread = threading.Thread(
-        target=_flush_loop, name="bq-batch-flusher", daemon=True
-    )
-    _flush_thread.start()
-
-
-def _stop_batch_flush_thread() -> None:
-    """Sinaliza a parada do laço e faz o flush final, síncrono.
-
-    `max_retries=1` com `requisicao_unica=True` (que desliga também o retry da
-    lib do BigQuery) no flush de encerramento é deliberado: aqui o orçamento não
-    é "conseguir escrever", é "não estourar o `terminationGracePeriod`". Uma
-    tentativa que falha cai imediatamente na DLQ, que é recuperável; insistir
-    com backoff arriscaria o SIGKILL no meio do caminho e aí não sobraria nem a
-    DLQ.
-
-    A ordem dos três passos é o que faz o encerramento não perder linha:
-    primeiro deixa o pool escoar (o que estava na fila entra no buffer), depois
-    esvazia o buffer, e só então cancela o que sobrou. Invertida, cada etapa
-    descartaria o trabalho da anterior.
-    """
-    _flush_stop_event.set()
-    _drenar_pool_de_escrita(float(getattr(env, "BIGQUERY_SHUTDOWN_DRAIN_SECONDS", 3.0)))
-    try:
-        flush_bigquery_batch_buffer(
-            max_retries=1,
-            initial_delay=0.0,
-            timeout=float(getattr(env, "BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS", 5.0)),
-            requisicao_unica=True,
-        )
-    except Exception:
-        pass
-    _shutdown_write_executor()
-
-
-# ---------------------------------------------------------------------------
-# Flush no encerramento por sinal.
-#
-# `atexit` sozinho não cobre o caso real. Como `src/app.py` já documenta, a
-# uvicorn instala o próprio handler de SIGTERM e, ao sair de `serve()`,
-# restaura o handler anterior e faz `signal.raise_signal()`. Se o handler
-# anterior for o default, o processo morre ali — sem passar por `atexit` — e
-# tudo que estava no buffer some em silêncio a cada rollout.
-#
-# A saída é instalar o nosso handler *antes* da uvicorn: é ele que a uvicorn
-# guarda como "anterior", restaura e re-levanta. Assim o flush acontece no
-# caminho que de fato executa, e em seguida delegamos ao handler que estava lá
-# antes de nós, preservando a semântica original de encerramento.
-# ---------------------------------------------------------------------------
-
-_previous_signal_handlers: dict = {}
-_signal_handlers_installed = False
-
-
-def _handle_shutdown_signal(signum, frame) -> None:
-    """Drena o buffer e devolve o controle ao handler anterior."""
-    try:
-        _stop_batch_flush_thread()
-    except Exception:
-        pass  # nunca deixar o encerramento falhar por causa do flush
-
-    previous = _previous_signal_handlers.get(signum, signal.SIG_DFL)
-    if callable(previous):
-        previous(signum, frame)
-        return
-    if previous == signal.SIG_IGN:
-        return
-    # SIG_DFL (ou None, que o CPython usa para "handler default"): restaura o
-    # comportamento padrão e re-levanta, para o processo morrer com o mesmo
-    # código de saída que teria sem a nossa interposição.
-    with contextlib.suppress(Exception):
-        signal.signal(signum, signal.SIG_DFL)
-        signal.raise_signal(signum)
-
-
-# Marca o handler como nosso. Serve para reconhecê-lo quando este módulo é
-# carregado mais de uma vez no mesmo processo (os testes recarregam o arquivo
-# sob outro nome para exercitá-lo com um `env` sintético): sem a marca, cada
-# carga encadearia mais um handler sobre o anterior e o encerramento passaria
-# por uma pilha de flushes de módulos-fantasma.
-_handle_shutdown_signal._bq_flush_handler = True
-
-
-def _install_shutdown_signal_handlers() -> None:
-    """Instala o flush em SIGTERM/SIGINT (idempotente e best-effort).
-
-    `signal.signal` só funciona na thread principal; em worker, em teste sob
-    pytest-xdist ou em uso embarcado deste módulo a instalação simplesmente não
-    acontece, e o `atexit` volta a ser a única rede — que é o comportamento
-    anterior, não uma regressão.
-    """
-    global _signal_handlers_installed
-    if _signal_handlers_installed:
-        return
-    if threading.current_thread() is not threading.main_thread():
-        return
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            atual = signal.getsignal(sig)
-            if getattr(atual, "_bq_flush_handler", False):
-                # Já há um handler nosso (outra carga deste módulo). Encadear
-                # em cima dele não acrescenta nada e só alonga o encerramento.
-                continue
-            _previous_signal_handlers[sig] = signal.signal(sig, _handle_shutdown_signal)
-        except (ValueError, OSError, RuntimeError) as e:
-            logger.warning(f"Não foi possível instalar handler para {sig!r}: {e}")
-    _signal_handlers_installed = True
+    """Pool de threads das escritas (ver `BigQueryWriter.executor`)."""
+    return _writer.executor
 
 
 def _get_sync_redis_client():
@@ -872,113 +586,17 @@ def enqueue_bigquery_row(
     Enqueues a row to the BigQuery batch buffer.
     Flushes automatically when pending rows reach batch_size threshold.
     """
-    batch_size = (
-        batch_size
-        if batch_size is not None
-        else getattr(env, "BIGQUERY_BATCH_SIZE", 50)
-    )
-    max_buffered = int(getattr(env, "BIGQUERY_BATCH_MAX_BUFFERED_ROWS", 10000))
-
-    rows_to_flush = None
-    evicted: list = []
-    if not _batch_buffer_lock.acquire(timeout=_BUFFER_LOCK_TIMEOUT_SECONDS):
-        # Não segurar a thread do pool de escrita esperando um lock que não
-        # vem: mandar a linha direto ao BigQuery preserva o dado, e perder o
-        # agrupamento é o menor dos males neste caminho (que não deve ocorrer).
-        logger.warning(
-            f"Buffer de lote indisponível para {table_full_name}; escrevendo a linha direto."
-        )
-        insert_rows_json_with_retry_and_dlq(table_full_name, [row])
-        return
-    try:
-        _batch_buffer.setdefault(table_full_name, []).append(row)
-        _bump_metric("rows_enqueued")
-
-        if len(_batch_buffer[table_full_name]) >= batch_size:
-            rows_to_flush = _batch_buffer[table_full_name]
-            _batch_buffer[table_full_name] = []
-
-        # Teto global: se o escoamento parou, o buffer não pode crescer até
-        # derrubar o pod por memória. As linhas mais antigas saem para a DLQ,
-        # de onde são recuperáveis — nunca são simplesmente descartadas.
-        total = sum(len(rows) for rows in _batch_buffer.values())
-        if total > max_buffered:
-            excedente = total - max_buffered
-            for tabela in list(_batch_buffer):
-                if excedente <= 0:
-                    break
-                linhas = _batch_buffer[tabela]
-                if not linhas:
-                    continue
-                corte = min(excedente, len(linhas))
-                evicted.append((tabela, linhas[:corte]))
-                _batch_buffer[tabela] = linhas[corte:]
-                excedente -= corte
-    finally:
-        _batch_buffer_lock.release()
-
-    for tabela, linhas in evicted:
-        _bump_metric("rows_evicted", len(linhas))
-        logger.critical(
-            f"Buffer de escrita do BigQuery estourou o teto de {max_buffered} linhas: "
-            f"{len(linhas)} linha(s) de {tabela} foram desviadas para a DLQ."
-        )
-        _persist_to_dlq(tabela, linhas, "buffer de lote excedeu o teto configurado")
-
-    if rows_to_flush:
-        insert_rows_json_with_retry_and_dlq(table_full_name, rows_to_flush)
+    _writer.enqueue(table_full_name, row, batch_size)
 
 
-def flush_bigquery_batch_buffer(
-    table_full_name: str = None,
-    max_retries: int = 3,
-    initial_delay: float = 0.5,
-    timeout: float = None,
-    requisicao_unica: bool = False,
-) -> None:
+def flush_bigquery_batch_buffer(table_full_name: str = None, **prazos) -> None:
     """
     Flushes pending rows in the batch buffer to BigQuery.
     If table_full_name is specified, flushes only that table. Otherwise flushes all tables.
 
-    `max_retries`/`initial_delay`/`requisicao_unica` existem para o flush de
-    encerramento, que troca insistência por prazo — ver `_stop_batch_flush_thread`.
+    `prazos` são os de `insert_rows_json_with_retry_and_dlq`.
     """
-    tables_to_flush = {}
-    if not _batch_buffer_lock.acquire(timeout=_BUFFER_LOCK_TIMEOUT_SECONDS):
-        logger.error(
-            "Não foi possível adquirir o lock do buffer para descarregar em lote; "
-            "as linhas seguem em memória até a próxima tentativa."
-        )
-        return
-    try:
-        if table_full_name:
-            if _batch_buffer.get(table_full_name):
-                tables_to_flush[table_full_name] = _batch_buffer[table_full_name]
-                _batch_buffer[table_full_name] = []
-        else:
-            for tbl, rows in _batch_buffer.items():
-                if rows:
-                    tables_to_flush[tbl] = rows
-            _batch_buffer.clear()
-    finally:
-        _batch_buffer_lock.release()
-
-    if not tables_to_flush:
-        return
-
-    _bump_metric("flush_calls")
-    for tbl, rows in tables_to_flush.items():
-        try:
-            insert_rows_json_with_retry_and_dlq(
-                tbl,
-                rows,
-                max_retries=max_retries,
-                initial_delay=initial_delay,
-                timeout=timeout,
-                requisicao_unica=requisicao_unica,
-            )
-        except Exception as e:
-            logger.error(f"Erro ao descarregar buffer em lote para {tbl}: {e}")
+    _writer.flush(table_full_name, **prazos)
 
 
 def _gravar_linha(table_full_name: str, row: dict, use_batch: bool, span=None) -> None:
@@ -3255,15 +2873,15 @@ async def drain_bigquery_dlq_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Module-level initialisation — must come after flush_bigquery_batch_buffer is
-# defined so the flush thread can call it safely.
+# Module-level initialisation — must come after the insert and DLQ functions are
+# defined so the flush thread can call them safely.
 # ---------------------------------------------------------------------------
 
 # Rede de segurança para o encerramento programático (testes, uso embarcado,
 # `sys.exit`). Atenção ao que `atexit` NÃO cobre: morte por sinal com handler
-# default não passa por aqui — daí `_install_shutdown_signal_handlers()` logo
-# abaixo, que é o caminho que de fato executa em produção.
-atexit.register(_stop_batch_flush_thread)
+# default não passa por aqui — daí o `install_signal_handlers()` logo abaixo,
+# que é o caminho que de fato executa em produção.
+atexit.register(_writer.stop)
 
 # Encerra o pool de leituras no mesmo momento (não espera query pendurada).
 atexit.register(_shutdown_read_executor)
@@ -3272,7 +2890,7 @@ atexit.register(_shutdown_read_executor)
 # capturar os sinais: é o handler que ela guarda como "anterior", restaura ao
 # sair de `serve()` e re-levanta. Como este módulo é importado por `src.app`,
 # que a `src.main` importa antes de `mcp.run()`, a ordem está garantida.
-_install_shutdown_signal_handlers()
+_writer.install_signal_handlers()
 
 # Start the periodic background flush thread for the lifetime of this process.
-_start_batch_flush_thread()
+_writer.start()

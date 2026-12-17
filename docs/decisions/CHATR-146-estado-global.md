@@ -169,6 +169,8 @@ O bug do uptime foi corrigido: `uptime_seconds()` lê o `started_at` do `AppCont
 
 **Entregue no [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501).** `src/observability/metrics.py` segue o molde do `Tracing`: a classe `Metrics` tem `.enabled`, `.setup()` idempotente e os cinco instrumentos como atributos de instância, e a instância do processo (`get_metrics()`) fica **fora** do `AppContext`, pelo mesmo motivo (o `MeterProvider` é global e `create_app()` o configura no import, antes do lifespan). `setup_metrics()`, `is_metrics_enabled()`, `record_tool_call()`, `track_active_tool_call()` e `record_dependency_call()` viraram wrappers finos dela. O `ToolCallTracingMiddleware(tracing, metrics)` recebe as duas instâncias no construtor; os pontos de `mcp.dependency.*` (`check_redis` e o ciclo do Rock in Rio) são funções de módulo, sem onde receber a instância, e seguem chamando o wrapper, que a resolve a cada chamada. `reset_for_tests()` e `configure_for_test()` saíram: o teste constrói `Metrics(provider=MeterProvider(metric_readers=[leitor]))`. Nomes, unidades, descrições e atributos das séries não mudaram, e um teste de contrato os trava.
 
+**Entregue no [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499), para o caminho de escrita do BigQuery.** O `BigQueryWriter` ([bq_writer.py](../../src/utils/bq_writer.py)) é o dono do buffer, da thread de flush, do pool, das métricas e dos handlers de sinal. O insert e a DLQ entram pelo construtor, e o módulo não importa nada de `src`. A instância do processo é `_writer`, em [bigquery.py](../../src/utils/bigquery.py), atribuída uma única vez e obtida por `get_bigquery_writer()`; `enqueue_bigquery_row()`, `flush_bigquery_batch_buffer()` e `get_bigquery_write_metrics()` continuam como API pública e só delegam. Fica **fora** do `AppContext` por causa da C1. Os sinais, o `atexit` e a thread seguem iniciados no import de `bigquery.py`, porque o handler precisa existir antes de a uvicorn capturar os sinais. `reset_bigquery_write_metrics()` saiu: nenhum teste a usava.
+
 ### D5 — health checks por closure (CHATR-151)
 
 `HealthRegistry.register()` já aceita um callable. Registrar closures que capturam o contexto elimina `_redis_backend` e `reset_redis_backend()` sem tocar na arquitetura do registry:
@@ -257,7 +259,9 @@ Cinco pontos do levantamento original não sobreviveram ao contato com o código
 
 O D1 justificava-se dizendo que `_stop_batch_flush_thread()` "passa a ser o caminho normal de saída" num lifespan. Não passa: [app.py:203-215](../../src/app.py#L203-L215) documenta que **o teardown do lifespan NÃO roda em SIGTERM** — a uvicorn restaura o handler original e faz `signal.raise_signal()` ao sair de `serve()`, matando o processo antes do desenrolar. Por isso `bigquery.py` instala o **próprio** handler ([bigquery.py:401-425](../../src/utils/bigquery.py#L401-L425)), deliberadamente, para ser o "handler anterior" que a uvicorn re-levanta.
 
-Todo o caminho de escrita do BigQuery sai do escopo do D1. Já tem encerramento determinístico, por um caminho que o lifespan não alcança. O redesenho, se vier, tem card próprio: [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499).
+Todo o caminho de escrita do BigQuery sai do escopo do D1. Já tem encerramento determinístico, por um caminho que o lifespan não alcança. O redesenho tem card próprio: [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499).
+
+**Reconfirmado em 2026-12-17 com o fastmcp 3.4.11.** [test_bq_sigterm.py](../../src/tests/unit/utils/test_bq_sigterm.py) sobe um servidor de verdade, envia SIGTERM e confere as duas metades: o teardown do lifespan não roda, e a linha que estava no buffer chega ao BigQuery. Se uma versão futura mudar isso, o teste acusa.
 
 ### C2 — o inventário da categoria A está incompleto e com linhas defasadas
 
@@ -296,7 +300,7 @@ Todas as decisões estão entregues: D1 (#267, #272, #274), D2 (#270, #271, #273
 | O que sobra | Onde | Destino |
 |---|---|---|
 | `_app_context` | [context.py](../../src/context.py) | O próprio holder ("Como o `AppContext` chega aos call sites") |
-| Caminho de escrita do BigQuery (`_write_executor`, `_flush_thread`, signal handlers) e `reset_bigquery_write_metrics()` | [bigquery.py](../../src/utils/bigquery.py) | [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499) (C1) |
+| ~~Caminho de escrita do BigQuery (`_write_executor`, `_flush_thread`, signal handlers) e `reset_bigquery_write_metrics()`~~ | [bq_writer.py](../../src/utils/bq_writer.py) | Entregue no [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499) (D4, C1) |
 | ~~`_metrics_enabled`, `_setup_attempted`, instrumentos e `reset_for_tests()`~~ | [metrics.py](../../src/observability/metrics.py) | Entregue no [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501) (D4) |
 | ~~`ERROR_SOURCE`, `API_STATUS_*`, `VERSION_PLACEHOLDER`~~ | IPTU, `tool_versioning.py` | Entregue no [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500) (D7) |
 | `_redacao_instalada`, `_google_adc_verdict` | `log.py`, `preflight.py` | Aceitos, ver "O que fica como está" |
