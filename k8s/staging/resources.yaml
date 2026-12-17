@@ -26,6 +26,11 @@ spec:
     metadata:
       labels:
         app: mcp
+      annotations:
+        # O sidecar do Istio sai 5s depois do SIGTERM por padrão, antes de o
+        # app encerrar a escrita do BigQuery. Racional e conta em
+        # k8s/prod/resources.yaml (CHATR-499).
+        proxy.istio.io/config: '{"terminationDrainDuration": "45s"}'
     spec:
       # KSA com Workload Identity (INFRAVPIA-927), declarada no fim deste
       # arquivo. Enquanto `GOOGLE_AUTH_MODE` não for `adc`, o app continua

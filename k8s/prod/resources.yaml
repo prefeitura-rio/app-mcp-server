@@ -50,6 +50,19 @@ spec:
     metadata:
       labels:
         app: mcp
+      annotations:
+        # O sidecar do Istio recebe o SIGTERM junto com o preStop do app e, por
+        # padrão, sai 5s depois. O app só recebe o SIGTERM aos 10s, então
+        # gravava o flush final do BigQuery e a DLQ no Redis sem rede, e tudo
+        # caía no arquivo efêmero do pod (CHATR-499; medido nos logs do rollout
+        # de 16/12/2026: o proxy saiu ~5s antes de o app começar a encerrar).
+        # No dreno, o agente do Istio só fecha a entrada (`inboundonly`): a
+        # saída segue funcionando até o fim deste prazo. 45s cobre os ~36s do
+        # pior caso do encerramento (preStop + BigQueryWriter.stop(), ver
+        # `terminationGracePeriodSeconds` abaixo) e fica abaixo dos 60s. Efeito
+        # colateral: o pod que sai leva ~45s para terminar, mesmo com o app já
+        # encerrado. Mudar o ProxyConfig só vale para pods novos.
+        proxy.istio.io/config: '{"terminationDrainDuration": "45s"}'
     spec:
       # Espalha os pods entre zonas e hosts diferentes para que a perda de
       # uma zona ou de um nó não derrube a maioria das réplicas de uma vez.
