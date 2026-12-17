@@ -11,7 +11,7 @@ import uuid
 # `time` (o módulo) sob alias porque `datetime.time` (a classe) já ocupa o nome
 # neste módulo — ver o import de `datetime` mais abaixo e `_normalize_bq_value`.
 import time as _time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, ThreadPoolExecutor
 from decimal import Decimal
 import google.auth
 from google.cloud import bigquery
@@ -142,13 +142,14 @@ def _writer_config() -> WriterConfig:
 
 
 # Atribuída uma única vez, como `_metrics` em `src/observability/metrics.py`. As
-# lambdas resolvem o nome na hora da chamada: as duas funções são definidas mais
+# lambdas resolvem o nome na hora da chamada: as funções são definidas mais
 # abaixo, e os testes as substituem no módulo.
 _writer = BigQueryWriter(
     config=_writer_config(),
     inserir=lambda *args, **kwargs: insert_rows_json_with_retry_and_dlq(
         *args, **kwargs
     ),
+    inserir_sem_dlq=lambda *args, **kwargs: _insert_rows_json_raw(*args, **kwargs),
     persistir_dlq=lambda *args: _persist_to_dlq(*args),
 )
 
@@ -169,8 +170,16 @@ def get_bigquery_write_metrics() -> dict:
 
 
 def _get_write_executor() -> ThreadPoolExecutor:
-    """Pool de threads das escritas (ver `BigQueryWriter.executor`)."""
+    """Pool de escrita para a manutenção da DLQ (ver `BigQueryWriter.executor`).
+
+    Quem grava linha usa `_get_save_executor`.
+    """
     return _writer.executor
+
+
+def _get_save_executor() -> Executor:
+    """O mesmo pool, com registro: o job não se perde na fila no encerramento."""
+    return _writer.executor_de_jobs
 
 
 def _get_sync_redis_client():
@@ -547,7 +556,8 @@ def _insert_rows_json_raw(
             if _e_falha_permanente(e):
                 break
             if attempt < max_retries:
-                _time.sleep(initial_delay * (2 ** (attempt - 1)))
+                if _writer.esperar_backoff(initial_delay * (2 ** (attempt - 1))):
+                    break  # encerrando: a DLQ agora vale mais que insistir
 
     raise last_exception
 
@@ -616,9 +626,9 @@ def _gravar_linha(table_full_name: str, row: dict, use_batch: bool, span=None) -
         if span is not None:
             span.set_attribute("bigquery.durable", False)
     else:
-        insert_rows_json_with_retry_and_dlq(table_full_name, [row])
+        confirmada = _writer.gravar_direto(table_full_name, row)
         if span is not None:
-            span.set_attribute("bigquery.durable", True)
+            span.set_attribute("bigquery.durable", confirmada)
 
 
 def _tamanho_do_valor_da_resposta(valor) -> dict:
@@ -721,7 +731,7 @@ async def save_response_in_bq_background(
         loop = asyncio.get_running_loop()
         await run_in_executor_with_context(
             loop,
-            _get_write_executor(),
+            _get_save_executor(),
             save_response_in_bq,
             data,
             endpoint,
@@ -884,7 +894,7 @@ async def save_cor_alert_in_bq_background(
         loop = asyncio.get_running_loop()
         await run_in_executor_with_context(
             loop,
-            _get_write_executor(),
+            _get_save_executor(),
             save_cor_alert_in_bq,
             alert_id,
             user_id,
@@ -979,7 +989,7 @@ async def save_cor_alert_to_queue_background(
         loop = asyncio.get_running_loop()
         await run_in_executor_with_context(
             loop,
-            _get_write_executor(),
+            _get_save_executor(),
             save_cor_alert_to_queue,
             alert_id,
             user_id,

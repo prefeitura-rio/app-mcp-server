@@ -8,7 +8,8 @@ O que estes testes prendem, em ordem de gravidade:
 
 1. Nenhuma linha some em silêncio. O teto do buffer desvia as mais antigas para
    a DLQ, o flush não perde o lote que está fora do lock e o encerramento
-   drena o pool antes de esvaziar o buffer.
+   drena o pool antes de esvaziar o buffer. Job na fila e lote preso num insert
+   também têm destino: o flush final ou a DLQ.
 2. Nenhuma I/O acontece com o lock do buffer tomado. Um insert lento que o
    segurasse travaria `enqueue`, o flush periódico e `/health/detail`.
 3. Falha de escrita nunca derruba quem não tem culpa: a exceção de uma tabela
@@ -152,8 +153,12 @@ def criar_writer():
     def _criar(**config):
         inserir = _Insercoes()
         dlq = _Dlq()
+        # O mesmo dublê nos dois inserts: só o do flush final recebe prazos.
         writer = BigQueryWriter(
-            config=_config(**config), inserir=inserir, persistir_dlq=dlq
+            config=_config(**config),
+            inserir=inserir,
+            inserir_sem_dlq=inserir,
+            persistir_dlq=dlq,
         )
         criados.append(writer)
         return writer, inserir, dlq
@@ -750,21 +755,518 @@ def test_stop_e_idempotente(criar_writer):
     assert len(inserir.chamadas) == 1
 
 
-@pytest.mark.parametrize("origem", ["inserir", "flush"])
-def test_stop_nunca_propaga_excecao(criar_writer, monkeypatch, origem):
-    """Encerramento não pode quebrar por causa da escrita."""
-    writer, inserir, _ = criar_writer(batch_size=100)
+@pytest.mark.parametrize(
+    "etapa", ["_esperar_threads", "_executar_pendentes", "_flush_final"]
+)
+def test_etapa_que_falha_nao_impede_a_dlq(criar_writer, monkeypatch, etapa):
+    """Cada etapa é isolada: a última rede funciona mesmo se as outras quebrarem."""
+    writer, inserir, dlq = criar_writer(batch_size=100)
     writer.enqueue(TABELA, {"i": 1})
-    if origem == "inserir":
-        inserir.erros[TABELA] = RuntimeError("falha sintética")
-    else:
 
-        def _explodir(*_args, **_kwargs):
-            raise RuntimeError("falha sintética")
+    def _explodir(*_args, **_kwargs):
+        raise RuntimeError("falha sintética")
 
-        monkeypatch.setattr(writer, "flush", _explodir)
+    monkeypatch.setattr(writer, etapa, _explodir)
 
     writer.stop()
+
+    assert {"i": 1} in inserir.linhas_gravadas() + dlq.linhas_desviadas()
+
+
+def test_dlq_de_uma_tabela_que_falha_nao_impede_a_das_outras(criar_writer):
+    writer, inserir, _ = criar_writer(batch_size=100)
+    inserir.erros = {TABELA_A: RuntimeError("fora"), TABELA_B: RuntimeError("fora")}
+    salvas = []
+
+    def _persistir(tabela, linhas, erro):
+        if tabela == TABELA_A:
+            raise RuntimeError("DLQ sintética fora")
+        salvas.extend(linhas)
+
+    writer._persistir_dlq = _persistir
+    writer.enqueue(TABELA_A, {"i": 1})
+    writer.enqueue(TABELA_B, {"i": 2})
+
+    writer.stop()
+
+    assert salvas == [{"i": 2}]
+
+
+# ---------------------------------------------------------------------------
+# Encerramento sem perda: a linha está sempre em pelo menos um lugar
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def insert_preso():
+    """Gancho de `_Insercoes` que prende o insert até o fim do teste.
+
+    Devolve `(gancho, entrou)`. Só prende o insert da operação normal: o do
+    flush final chega com prazos, e nele o teste quer ver o caminho seguir.
+    """
+    entrou = threading.Event()
+    liberar = threading.Event()
+
+    def _gancho(_tabela, _linhas, prazos):
+        if not prazos:
+            entrou.set()
+            liberar.wait(timeout=ESPERA_MAXIMA * 2)
+
+    yield _gancho, entrou
+    liberar.set()
+
+
+def test_lote_preso_na_thread_de_flush_vai_para_a_dlq(criar_writer, insert_preso):
+    """P2: o lote já saiu do buffer e o insert não voltou a tempo."""
+    writer, inserir, dlq = criar_writer(
+        batch_size=100, flush_interval_s=0.01, shutdown_drain_s=0.1
+    )
+    inserir.gancho, entrou = insert_preso
+    writer.enqueue(TABELA, {"i": 1})
+    writer.start()
+    assert entrou.wait(timeout=ESPERA_MAXIMA)
+
+    writer.stop()
+
+    assert dlq.linhas_desviadas() == [{"i": 1}]
+
+
+def test_lotes_seguintes_do_mesmo_flush_tambem_vao_para_a_dlq(
+    criar_writer, insert_preso
+):
+    """O flush tira todas as tabelas do buffer e grava uma por vez.
+
+    Enquanto a primeira não volta, as outras só existem na pilha da thread.
+    """
+    writer, inserir, dlq = criar_writer(
+        batch_size=100, flush_interval_s=0.01, shutdown_drain_s=0.1
+    )
+    inserir.gancho, entrou = insert_preso
+    writer.enqueue(TABELA_A, {"i": 1})
+    writer.enqueue(TABELA_B, {"i": 2})
+    writer.start()
+    assert entrou.wait(timeout=ESPERA_MAXIMA)
+
+    writer.stop()
+
+    assert sorted(linha["i"] for linha in dlq.linhas_desviadas()) == [1, 2]
+
+
+def test_lote_preso_no_pool_vai_para_a_dlq(criar_writer, insert_preso):
+    """P3: o lote completou numa thread do pool, que ficou presa no insert."""
+    writer, inserir, dlq = criar_writer(batch_size=3, shutdown_drain_s=0.1)
+    inserir.gancho, entrou = insert_preso
+    for i in range(3):
+        writer.executor_de_jobs.submit(writer.enqueue, TABELA, {"i": i})
+    assert entrou.wait(timeout=ESPERA_MAXIMA)
+
+    writer.stop()
+
+    assert sorted(linha["i"] for linha in dlq.linhas_desviadas()) == [0, 1, 2]
+
+
+def test_escrita_direta_presa_vai_para_a_dlq(criar_writer, insert_preso):
+    """O alerta do COR grave não passa pelo buffer, mas passa pelo registro."""
+    writer, inserir, dlq = criar_writer(shutdown_drain_s=0.1)
+    inserir.gancho, entrou = insert_preso
+    writer.executor_de_jobs.submit(writer.gravar_direto, TABELA, {"i": 1})
+    assert entrou.wait(timeout=ESPERA_MAXIMA)
+
+    writer.stop()
+
+    assert dlq.linhas_desviadas() == [{"i": 1}]
+
+
+def test_jobs_que_nenhum_worker_comecou_sao_gravados(criar_writer, insert_preso):
+    """P4: o pool inteiro preso, e a fila atrás dele."""
+    writer, inserir, dlq = criar_writer(
+        batch_size=100, max_workers=1, shutdown_drain_s=0.1
+    )
+    inserir.gancho, entrou = insert_preso
+    writer.executor_de_jobs.submit(writer.gravar_direto, TABELA, {"i": 0})
+    assert entrou.wait(timeout=ESPERA_MAXIMA)
+    futuros = [
+        writer.executor_de_jobs.submit(writer.enqueue, TABELA, {"i": i})
+        for i in range(1, 11)
+    ]
+
+    writer.stop()
+
+    finais = [linhas for _, linhas, prazos in inserir.chamadas if prazos]
+    assert finais == [[{"i": i} for i in range(1, 11)]]
+    assert dlq.linhas_desviadas() == [{"i": 0}]
+    assert all(futuro.done() for futuro in futuros)
+
+
+def test_stop_espera_o_job_que_um_worker_acabou_de_assumir(criar_writer):
+    """Entre assumir o job e entregar a linha, ela só existe na pilha do worker."""
+    writer, inserir, dlq = criar_writer(batch_size=100, shutdown_drain_s=0.01)
+    assumido = threading.Event()
+
+    def _job_serializando():
+        assumido.set()
+        # Passa do prazo do pool, mas não do da entrega.
+        time.sleep(0.2)
+        writer.enqueue(TABELA, {"i": 1})
+
+    writer.executor_de_jobs.submit(_job_serializando)
+    assert assumido.wait(timeout=ESPERA_MAXIMA)
+
+    writer.stop()
+
+    assert {"i": 1} in inserir.linhas_gravadas() + dlq.linhas_desviadas()
+
+
+def test_insert_que_termina_no_prazo_nao_vai_para_a_dlq(criar_writer):
+    """Esperar a thread de flush evita duplicar o que ela estava por confirmar."""
+    writer, inserir, dlq = criar_writer(
+        batch_size=100, flush_interval_s=0.01, shutdown_drain_s=ESPERA_MAXIMA
+    )
+    entrou = threading.Event()
+    encerrando = writer._encerrando
+
+    def _gancho(*_):
+        entrou.set()
+        # Só termina depois de o encerramento já ter começado.
+        encerrando.wait(timeout=ESPERA_MAXIMA)
+        time.sleep(0.1)
+
+    inserir.gancho = _gancho
+    writer.enqueue(TABELA, {"i": 1})
+    writer.start()
+    assert entrou.wait(timeout=ESPERA_MAXIMA)
+
+    writer.stop()
+
+    assert inserir.linhas_gravadas() == [{"i": 1}]
+    assert dlq.chamadas == []
+
+
+def test_flush_final_grava_as_tabelas_em_paralelo(criar_writer):
+    """Em sequência, a barreira nunca completaria."""
+    writer, inserir, dlq = criar_writer(batch_size=100)
+    barreira = threading.Barrier(3)
+    inserir.gancho = lambda *_: barreira.wait(timeout=ESPERA_MAXIMA)
+    for tabela in (TABELA, TABELA_A, TABELA_B):
+        writer.enqueue(tabela, {"t": tabela})
+
+    writer.stop()
+
+    assert len(inserir.chamadas) == 3
+    assert not barreira.broken
+    assert dlq.chamadas == []
+
+
+def test_flush_final_mudo_respeita_um_prazo_so_e_cai_na_dlq(criar_writer):
+    """O prazo é do conjunto, não por tabela, e não depende do `timeout` HTTP."""
+    writer, inserir, dlq = criar_writer(batch_size=100, shutdown_timeout_s=0.3)
+    liberar = threading.Event()
+    inserir.gancho = lambda *_: liberar.wait(timeout=ESPERA_MAXIMA)
+    for i, tabela in enumerate((TABELA, TABELA_A, TABELA_B)):
+        writer.enqueue(tabela, {"i": i})
+
+    inicio = time.monotonic()
+    writer.stop()
+    duracao = time.monotonic() - inicio
+    liberar.set()
+
+    assert duracao < 0.3 * 3
+    assert sorted(linha["i"] for linha in dlq.linhas_desviadas()) == [0, 1, 2]
+
+
+def test_falha_no_flush_final_vai_uma_vez_para_a_dlq_com_o_motivo(criar_writer):
+    writer, inserir, dlq = criar_writer(batch_size=100)
+    inserir.erros[TABELA] = RuntimeError("BigQuery sintético fora")
+    writer.enqueue(TABELA, {"i": 1})
+    writer.enqueue(TABELA, {"i": 2})
+
+    writer.stop()
+
+    assert dlq.chamadas == [(TABELA, [{"i": 1}, {"i": 2}], "BigQuery sintético fora")]
+
+
+def test_dlq_do_encerramento_agrupa_os_lotes_por_tabela(criar_writer, insert_preso):
+    """Com o Redis mudo, cada item custa um timeout: um por tabela, não por lote."""
+    writer, inserir, dlq = criar_writer(
+        batch_size=100, max_workers=3, shutdown_drain_s=0.1
+    )
+    inserir.gancho, _ = insert_preso
+    inserir.erros[TABELA] = RuntimeError("fora")
+    for i in range(3):
+        writer.executor_de_jobs.submit(writer.gravar_direto, TABELA, {"i": i})
+    writer.enqueue(TABELA, {"i": 3})
+
+    writer.stop()
+
+    assert len(dlq.chamadas) == 1
+    assert sorted(linha["i"] for linha in dlq.linhas_desviadas()) == [0, 1, 2, 3]
+
+
+def test_acumulo_grande_sai_em_blocos(criar_writer, monkeypatch):
+    """Uma requisição única passaria do teto do BigQuery e seria recusada sempre."""
+    monkeypatch.setattr(modulo_bq_writer, "MAX_LINHAS_POR_BLOCO", 4)
+    writer, inserir, dlq = criar_writer(batch_size=100)
+    inserir.erros[TABELA] = RuntimeError("fora")
+    for i in range(10):
+        writer.enqueue(TABELA, {"i": i})
+
+    writer.stop()
+
+    assert [len(linhas) for _, linhas, _ in inserir.chamadas] == [4, 4, 2]
+    assert [len(linhas) for _, linhas, _ in dlq.chamadas] == [4, 4, 2]
+    assert [linha["i"] for linha in dlq.linhas_desviadas()] == list(range(10))
+
+
+def test_no_encerramento_a_escrita_nova_so_vai_ao_buffer(criar_writer):
+    """Um insert começado agora não teria tempo de terminar."""
+    writer, inserir, _ = criar_writer(batch_size=1)
+    writer._encerrando.set()
+
+    writer.enqueue(TABELA, {"i": 1})
+    confirmada = writer.gravar_direto(TABELA, {"i": 2})
+
+    assert confirmada is False
+    assert inserir.chamadas == []
+    assert writer.metrics()["rows_buffered"] == 2
+
+
+def test_gravar_direto_confirma_e_sai_do_registro(criar_writer):
+    writer, inserir, _ = criar_writer()
+
+    assert writer.gravar_direto(TABELA, {"i": 1}) is True
+
+    assert inserir.chamadas == [(TABELA, [{"i": 1}], {})]
+    assert writer._em_voo == {}
+
+
+def test_gravar_direto_que_falha_propaga_e_sai_do_registro(criar_writer):
+    """Quem levantou já gravou a DLQ; ficar no registro duplicaria no `stop`."""
+    writer, inserir, dlq = criar_writer()
+    inserir.erros[TABELA] = RuntimeError("falha sintética")
+
+    with pytest.raises(RuntimeError):
+        writer.gravar_direto(TABELA, {"i": 1})
+
+    assert writer._em_voo == {}
+    writer.stop()
+    assert dlq.chamadas == []
+
+
+def test_expulsa_do_buffer_segue_registrada_ate_a_dlq_aceitar(criar_writer):
+    writer, _, _ = criar_writer(batch_size=100, max_buffered_rows=1)
+    em_voo_durante, salvas = [], []
+
+    def _persistir(tabela, linhas, erro):
+        em_voo_durante.append(len(writer._em_voo))
+        if len(em_voo_durante) == 1:
+            raise RuntimeError("DLQ sintética fora")
+        salvas.extend(linhas)
+
+    writer._persistir_dlq = _persistir
+    writer.enqueue(TABELA, {"i": 1})
+    with pytest.raises(RuntimeError):
+        writer.enqueue(TABELA, {"i": 2})
+
+    writer.stop()
+
+    assert em_voo_durante[0] == 1
+    assert salvas == [{"i": 1}]
+
+
+def test_buffer_travado_no_encerramento_ainda_vai_para_a_dlq(criar_writer, monkeypatch):
+    """Quem segura o lock pode ser a própria thread que o sinal interrompeu."""
+    monkeypatch.setattr(modulo_bq_writer, "ENTREGA_TIMEOUT_SECONDS", 0.05)
+    writer, inserir, dlq = criar_writer(batch_size=100)
+    writer.enqueue(TABELA, {"i": 1})
+
+    with _lock_tomado_por_outra_thread(writer._buffer_lock):
+        writer.stop()
+
+    assert dlq.linhas_desviadas() == [{"i": 1}]
+
+
+def test_enqueue_sem_lock_no_encerramento_vai_direto_para_a_dlq(
+    criar_writer, monkeypatch
+):
+    monkeypatch.setattr(modulo_bq_writer, "BUFFER_LOCK_TIMEOUT_SECONDS", 0.05)
+    writer, inserir, dlq = criar_writer()
+    writer._encerrando.set()
+
+    with _lock_tomado_por_outra_thread(writer._buffer_lock):
+        writer.enqueue(TABELA, {"i": 1})
+
+    assert inserir.chamadas == []
+    assert dlq.linhas_desviadas() == [{"i": 1}]
+
+
+def test_backoff_e_interrompido_pelo_encerramento(criar_writer):
+    writer, *_ = criar_writer()
+    assert writer.esperar_backoff(0.001) is False
+
+    devolvidos = []
+    thread = threading.Thread(
+        target=lambda: devolvidos.append(writer.esperar_backoff(60)), daemon=True
+    )
+    thread.start()
+    writer.stop()
+    thread.join(timeout=ESPERA_MAXIMA)
+
+    assert devolvidos == [True]
+
+
+def test_start_depois_do_stop_volta_a_operacao_normal(criar_writer):
+    writer, inserir, _ = criar_writer()
+    writer.stop()
+
+    writer.start()
+
+    assert writer.gravar_direto(TABELA, {"i": 1}) is True
+
+
+def test_job_devolve_o_resultado_e_a_excecao_a_quem_pediu(criar_writer):
+    writer, *_ = criar_writer()
+
+    def _falhar():
+        raise ValueError("falha sintética")
+
+    certo = writer.executor_de_jobs.submit(lambda a, b: a + b, 1, b=2)
+    errado = writer.executor_de_jobs.submit(_falhar)
+
+    assert certo.result(timeout=ESPERA_MAXIMA) == 3
+    with pytest.raises(ValueError):
+        errado.result(timeout=ESPERA_MAXIMA)
+    assert writer._jobs == {}
+    assert writer._entregando == set()
+
+
+def test_job_na_fila_nao_pode_ser_cancelado(criar_writer, insert_preso):
+    """Quem desiste de esperar a escrita não pode levar a linha junto."""
+    writer, inserir, dlq = criar_writer(
+        batch_size=100, max_workers=1, shutdown_drain_s=0.1
+    )
+    inserir.gancho, entrou = insert_preso
+    writer.executor_de_jobs.submit(writer.gravar_direto, TABELA, {"i": 0})
+    assert entrou.wait(timeout=ESPERA_MAXIMA)
+    na_fila = writer.executor_de_jobs.submit(writer.enqueue, TABELA, {"i": 1})
+
+    assert na_fila.cancel() is False
+    writer.stop()
+
+    assert {"i": 1} in inserir.linhas_gravadas()
+
+
+def test_job_assumido_pelo_encerramento_nao_roda_de_novo_no_worker(criar_writer):
+    writer, *_ = criar_writer(max_workers=1, shutdown_drain_s=0.05)
+    iniciada, liberar = threading.Event(), threading.Event()
+    writer.executor.submit(
+        lambda: (iniciada.set(), liberar.wait(timeout=ESPERA_MAXIMA))
+    )
+    assert iniciada.wait(timeout=ESPERA_MAXIMA)
+    pool = writer.executor
+    execucoes = []
+    writer.executor_de_jobs.submit(execucoes.append, 1)
+
+    writer._executar_pendentes()
+    liberar.set()
+    pool.shutdown(wait=True)
+
+    assert execucoes == [1]
+
+
+def test_job_submetido_com_o_pool_ja_fechado_roda_na_hora(criar_writer):
+    writer, *_ = criar_writer(batch_size=100)
+    writer.executor.shutdown(wait=True)
+
+    futuro = writer.executor_de_jobs.submit(writer.enqueue, TABELA, {"i": 1})
+
+    assert futuro.done()
+    assert writer.metrics()["rows_buffered"] == 1
+
+
+def test_stop_reentrante_volta_na_hora_e_o_primeiro_termina(criar_writer):
+    """Segundo sinal: interrompe a thread principal no meio do `stop()`."""
+    writer, inserir, _ = criar_writer(batch_size=100, shutdown_timeout_s=ESPERA_MAXIMA)
+    delegados = []
+    writer._previous_handlers[signal.SIGTERM] = lambda sig, _: delegados.append(sig)
+    durante = []
+
+    def _segundo_sinal(*_):
+        writer._on_signal(signal.SIGTERM, None)
+        writer.stop()
+        durante.append(list(delegados))
+
+    inserir.gancho = _segundo_sinal
+    writer.enqueue(TABELA, {"i": 1})
+
+    writer._on_signal(signal.SIGTERM, None)
+
+    assert durante == [[]], "o segundo sinal delegou antes de o primeiro terminar"
+    assert delegados == [signal.SIGTERM]
+    assert inserir.linhas_gravadas() == [{"i": 1}]
+
+
+def test_resumo_do_encerramento_e_uma_linha_sem_payload(criar_writer, logs):
+    writer, inserir, _ = criar_writer(batch_size=100)
+    inserir.gancho = lambda _t, linhas, _p: writer.bump("rows_written", len(linhas))
+    writer.enqueue(TABELA, {"campo": "valor-sintetico-sigiloso"})
+
+    writer.stop()
+    writer.stop()
+
+    mensagens = [registro["message"] for registro in logs]
+    resumos = [m for m in mensagens if "Escrita do BigQuery encerrada" in m]
+    assert len(resumos) == 1
+    assert "1 linha(s) gravada(s), 0 linha(s) na DLQ" in resumos[0]
+    assert not any("sigiloso" in m for m in mensagens)
+
+
+def test_resumo_sem_linhas_so_sai_quando_veio_de_um_sinal(criar_writer, logs):
+    """No rollout, prova que o encerramento rodou; no `atexit`, seria ruído."""
+    writer, *_ = criar_writer()
+    writer._previous_handlers[signal.SIGTERM] = lambda *_: None
+
+    writer.stop()
+    assert logs == []
+
+    writer._on_signal(signal.SIGTERM, None)
+    (registro,) = logs
+    assert "Escrita do BigQuery encerrada" in registro["message"]
+
+
+def test_encerramento_sob_carga_nao_perde_linha(criar_writer):
+    """Invariante inteira: escrita em lote e direta, inserts lentos, falhas, teto."""
+    for rodada in range(10):
+        writer, inserir, dlq = criar_writer(
+            batch_size=4,
+            max_buffered_rows=10,
+            flush_interval_s=0.002,
+            max_workers=3,
+            shutdown_drain_s=0.02,
+            shutdown_timeout_s=0.5,
+        )
+        confirmadas = []
+
+        # Cumpre o contrato do `inserir` de verdade: falha, já está na DLQ.
+        def _inserir(tabela, linhas, _dlq=dlq, _confirmadas=confirmadas, **prazos):
+            ids = [linha["i"] for linha in linhas]
+            time.sleep(0.001 * (ids[0] % 7))
+            if ids[0] % 5 == 0:
+                if not prazos:
+                    _dlq(tabela, linhas, "fora")
+                raise RuntimeError("falha sintética")
+            _confirmadas.extend(ids)
+
+        writer._inserir = writer._inserir_sem_dlq = _inserir
+        writer.start()
+        for i in range(200):
+            acao = writer.gravar_direto if i % 9 == 0 else writer.enqueue
+            tabela = (TABELA, TABELA_A, TABELA_B)[i % 3]
+            writer.executor_de_jobs.submit(acao, tabela, {"i": i})
+
+        writer.stop()
+
+        salvas = set(confirmadas) | {linha["i"] for linha in dlq.linhas_desviadas()}
+        assert salvas == set(range(200)), f"rodada {rodada}"
 
 
 # ---------------------------------------------------------------------------

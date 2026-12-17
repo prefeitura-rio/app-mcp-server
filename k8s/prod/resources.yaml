@@ -162,16 +162,21 @@ spec:
       # (kube-proxy, Istio EDS) convergir e parar de mandar tráfego novo para
       # este pod antes do SIGTERM efetivamente chegar ao processo.
       #
-      # Depois do SIGTERM, `src/utils/bigquery.py` drena o buffer de escrita
-      # de forma síncrona com teto de BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS (5s)
-      # por chamada de insert, uma por tabela em buffer. Estourar o grace
-      # period significa SIGKILL no meio do flush — e aí não sobra nem a DLQ,
-      # que é justamente a rede que o CHATR-103 construiu.
+      # Depois do SIGTERM, `BigQueryWriter.stop()` (`src/utils/bq_writer.py`)
+      # encerra a escrita do BigQuery em 5 etapas, cada uma com teto (CHATR-103,
+      # D22): espera do pool e da thread de flush (3s no total,
+      # BIGQUERY_SHUTDOWN_DRAIN_SECONDS), flush final com uma requisição por
+      # tabela, em paralelo (5s no total, BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS) e
+      # DLQ do que não foi confirmado (até 5s por tabela com o Redis mudo,
+      # REDIS_DLQ_TIMEOUT_SECONDS). Estourar o grace period significa SIGKILL
+      # no meio disso — e aí não sobra nem a DLQ, que é justamente a rede que
+      # o CHATR-103 construiu.
       #
-      # 60s cobre os dois: 10s de preStop + até 20s de flush (4 tabelas x 5s,
-      # pior caso observável) com folga, sem atrasar rollout de forma
-      # perceptível — o pod sai assim que termina, o valor é teto e não
-      # espera.
+      # Pior caso depois do SIGTERM: ~26s (2s da uvicorn + 3s de espera + até
+      # 1s de job já assumido por um worker + 5s de flush + 15s de DLQ, com 3
+      # tabelas e o Redis mudo). Com os 10s de preStop, ~36s. 60s cobre os dois
+      # com folga, sem atrasar rollout de forma perceptível — o pod sai assim
+      # que termina, o valor é teto e não espera.
       terminationGracePeriodSeconds: 60
 
 ---
