@@ -349,6 +349,20 @@ BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS = float(
 BIGQUERY_SHUTDOWN_DRAIN_SECONDS = float(
     getenv_or_action("BIGQUERY_SHUTDOWN_DRAIN_SECONDS", default="3.0", action="ignore")
 )
+# Quanto a uvicorn espera as requisições em andamento depois do SIGTERM antes de
+# cancelá-las ("Cancel N running task(s), timeout graceful shutdown exceeded").
+# O default é o mesmo que o fastmcp 3.4.11 já usava (2s): sem a variável, nada
+# muda. Uma `google_search` leva de 10 a 25s, então só um valor maior evita
+# cortá-la na troca de pod (CHATR-493).
+#
+# Esta espera roda ANTES do `BigQueryWriter.stop()`, que só começa quando a
+# uvicorn sai de `serve()`. Subir o valor exige subir junto, no manifesto,
+# `terminationGracePeriodSeconds` e o `terminationDrainDuration` do Istio,
+# senão o SIGKILL ou a saída do sidecar pegam o flush no meio. A conta está
+# em `k8s/prod/resources.yaml`.
+SHUTDOWN_GRACE_SECONDS = float(
+    getenv_or_action("SHUTDOWN_GRACE_SECONDS", default="2.0", action="ignore")
+)
 # Teto de itens por chave da DLQ no Redis. A DLQ divide instância com o cache
 # de queries: sem teto, uma indisponibilidade longa do BigQuery encheria a
 # memória do Redis e derrubaria o cache junto — falha de escrita virando
