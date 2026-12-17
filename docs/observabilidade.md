@@ -51,7 +51,7 @@ CHATR-114).
 | `setup_tracing()` | [tracing.py:75](../src/observability/tracing.py#L75) | Cria `TracerProvider` + `OTLPSpanExporter` + `BatchSpanProcessor`. **Idempotente** e **nunca levanta exceção** — falha vira log e tracing desligado. |
 | `is_tracing_enabled()` | [tracing.py:44](../src/observability/tracing.py#L44) | Consulta se o setup deu certo. Usado por `main.py` para decidir se instrumenta a camada ASGI. |
 | `get_tracer()` | [tracing.py:155](../src/observability/tracing.py#L155) | **Ponto de reuso**: qualquer módulo que queira um span manual chama isto. Tracer nomeado `app-mcp-server`. |
-| `run_in_executor_with_context()` | [tracing.py:160](../src/observability/tracing.py#L160) | `loop.run_in_executor` que copia os `contextvars` para a thread, para o span aberto lá dentro continuar filho do `mcp.tool_call`. Ver seção 2.4. |
+| `run_in_executor_with_context()` | [executor.py](../src/utils/executor.py) | `loop.run_in_executor` que copia os `contextvars` para a thread, para o span aberto lá dentro continuar filho do `mcp.tool_call` e para o `user_id`/`request_id` do request chegarem junto. Saiu de `tracing.py` no CHATR-148. Ver seção 2.4. |
 
 #### Resource attributes
 
@@ -86,6 +86,14 @@ Nenhum sampler é configurado → **100% das traces** são exportadas.
 
 Registrado em [app.py:134](../src/app.py#L134), **somente quando**
 `setup_tracing()` retorna `True` **e** `not IS_LOCAL`.
+
+O atributo `mcp.tool.user_id` vem do `ContextVar` que o
+`RequestContextMiddleware` ([request_context.py](../src/middleware/request_context.py))
+publica, e não mais de uma extração própria dos argumentos da tool. Esse
+middleware é **incondicional** (sempre anexado, com ou sem OTel) e fica à frente
+do de tracing na lista de `mcp_middleware`, para o span já nascer vendo o
+contexto. Sem ele o atributo seria `unknown`. Em `IS_LOCAL` o SDK
+`mcp.server.fastmcp` não tem middleware e o contexto não é populado.
 
 | Span | Atributos |
 |---|---|
@@ -158,7 +166,7 @@ explícito aparece no painel, ausência some dele.
 **Propagação de contexto:** as 5 chamadas instrumentadas rodam em thread de
 executor, que **não** copia `contextvars` — e o contexto do OTel vive num
 contextvar. Todas passam por `run_in_executor_with_context()`
-([tracing.py:160](../src/observability/tracing.py#L160)), sem o qual os spans
+([executor.py](../src/utils/executor.py)), sem o qual os spans
 `bigquery.*` nasceriam como raiz de trace própria em vez de filhos do
 `mcp.tool_call`: existiriam, com duração e status, mas não daria para ir da tool
 lenta até a query que a segurou.
@@ -336,7 +344,7 @@ Em ordem de impacto sobre a capacidade de investigar um incidente:
 
 | Lacuna | Onde foi resolvida |
 |---|---|
-| Spans de BigQuery órfãos (executor não propaga `contextvars`) | `run_in_executor_with_context()`, seção 2.4 |
+| Spans de BigQuery órfãos (executor não propaga `contextvars`) | `run_in_executor_with_context()` (`src/utils/executor.py`), seção 2.4 |
 | `bigquery.read` sem dimensão de agrupamento | `bigquery.call_type`, seção 2.4 |
 | Sem `deployment.environment` no `Resource` (staging e prod no mesmo stream) | seção 2.1 |
 | Sem `k8s.pod.name` no `Resource` (recomendação do CHATR-114) | seção 2.1 |

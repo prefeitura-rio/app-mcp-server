@@ -14,6 +14,7 @@ from src.utils.bigquery import (
     get_bigquery_result,
 )
 from src.utils.error_interceptor import interceptor
+from src.utils.executor import run_in_executor_with_context
 from src.utils.log import logger
 from src.utils.pii import resumir_texto_livre
 
@@ -45,8 +46,8 @@ async def _geocodificar(address: str):
     do próprio cliente HTTP.
     """
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(
-        None, functools.partial(get_plus8_coords_from_address, address=address)
+    return await run_in_executor_with_context(
+        loop, None, functools.partial(get_plus8_coords_from_address, address=address)
     )
 
 

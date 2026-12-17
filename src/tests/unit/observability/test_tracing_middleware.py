@@ -17,12 +17,26 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 
+from src.middleware.request_context import RequestContextMiddleware
 from src.observability import metrics, tracing
 
 
 def _context(tool_name: str, arguments: dict | None = None):
     message = CallToolRequestParams(name=tool_name, arguments=arguments)
     return types.SimpleNamespace(message=message)
+
+
+async def _com_contexto_de_request(middleware, context, call_next):
+    """Roda `middleware` por dentro do `RequestContextMiddleware`, como no app.
+
+    O `user_id` do span vem do `ContextVar` que aquele middleware publica
+    (CHATR-148), não mais dos argumentos da tool.
+    """
+
+    async def _proximo(ctx):
+        return await middleware.on_call_tool(ctx, call_next)
+
+    return await RequestContextMiddleware().on_call_tool(context, _proximo)
 
 
 @pytest.fixture(autouse=True)
@@ -101,13 +115,15 @@ async def test_tracing_habilitado_cria_span_com_atributos_esperados(span_exporte
     async def call_next(ctx):
         return {"ok": True}
 
-    await middleware.on_call_tool(
-        _context("get_user_memory", {"user_id": "5521999999999"}), call_next
+    await _com_contexto_de_request(
+        middleware,
+        _context("get_user_memory", {"user_id": "usuario-sintetico-001"}),
+        call_next,
     )
 
     (span,) = span_exporter.get_finished_spans()
     assert span.attributes["mcp.tool.name"] == "get_user_memory"
-    assert span.attributes["mcp.tool.user_id"] == "5521999999999"
+    assert span.attributes["mcp.tool.user_id"] == "usuario-sintetico-001"
     assert span.attributes["mcp.tool.success"] is True
 
 
@@ -162,14 +178,16 @@ async def test_metrica_de_tool_call_nunca_carrega_user_id(
     async def call_next(ctx):
         return {"ok": True}
 
-    await middleware.on_call_tool(
-        _context("get_user_memory", {"user_id": "5521999999999"}), call_next
+    await _com_contexto_de_request(
+        middleware,
+        _context("get_user_memory", {"user_id": "usuario-sintetico-001"}),
+        call_next,
     )
 
     calls = _points(metrics_reader, "mcp.tool.calls")
     for point in calls:
         assert set(point.attributes.keys()) == {"mcp.tool.name", "status"}
-        assert "5521999999999" not in str(point.attributes)
+        assert "usuario-sintetico-001" not in str(point.attributes)
 
 
 @pytest.mark.asyncio

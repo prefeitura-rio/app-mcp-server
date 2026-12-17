@@ -20,6 +20,7 @@ from src.utils.log import logger
 from src.config.settings import Settings
 from src.middleware.http_guard import require_authenticated
 from src.middleware.hybrid_verifier import HybridTokenVerifier
+from src.middleware.request_context import RequestContextMiddleware
 from src.observability.metrics import setup_metrics
 from src.observability.tracing import (
     ToolCallTracingMiddleware,
@@ -147,7 +148,10 @@ def create_app() -> FastMCP:
     # sem o outro se só um deles falhar ao configurar.
     tracing_enabled = setup_tracing()
     metrics_enabled = setup_metrics()
-    mcp_middleware = []
+    # Contexto de request (CHATR-148). Sempre anexado, com ou sem OTel, e À
+    # FRENTE do tracing: o primeiro da lista é o mais externo, então o span
+    # `mcp.tool_call` já nasce enxergando `user_id`/`request_id`.
+    mcp_middleware = [RequestContextMiddleware()]
     if (tracing_enabled or metrics_enabled) and not IS_LOCAL:
         mcp_middleware.append(ToolCallTracingMiddleware(get_tracing()))
 
@@ -282,7 +286,16 @@ def create_app() -> FastMCP:
         "lifespan": health_lifespan,
         # "version": Settings.VERSION,
     }
-    if mcp_middleware:
+    # O `FastMCP` de `mcp.server.fastmcp` (IS_LOCAL) não tem middleware: o
+    # construtor não aceita `middleware=` e o `TypeError` derrubaria o import.
+    # Localmente os `ContextVar`s de `request_context` ficam sem valor — ver o
+    # docstring daquele módulo.
+    if IS_LOCAL:
+        logger.info(
+            "IS_LOCAL: o FastMCP do SDK não suporta middleware; o contexto de "
+            "request (user_id/request_id) não será populado."
+        )
+    else:
         mcp_kwargs["middleware"] = mcp_middleware
 
     mcp = FastMCP(**mcp_kwargs)  # pyright: ignore[reportCallIssue]

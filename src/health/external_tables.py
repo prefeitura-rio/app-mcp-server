@@ -34,6 +34,7 @@ import asyncio
 import time
 from typing import Dict, Optional
 
+from src.utils.executor import run_in_executor_with_context
 from src.utils.infisical import getenv_or_action
 from src.utils.log import logger
 
@@ -158,7 +159,7 @@ class ExternalTablesProbe:
             try:
                 # O cliente do BigQuery é síncrono; vai para o executor para não
                 # bloquear o event loop (mesmo padrão de `checks.check_bigquery`).
-                await loop.run_in_executor(None, _probe_table, table)
+                await run_in_executor_with_context(loop, None, _probe_table, table)
             except Exception as exc:  # noqa: BLE001 - o probe nunca derruba o laço
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 # A exceção completa (que carrega o ID da planilha) fica no log;

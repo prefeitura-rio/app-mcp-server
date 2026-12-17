@@ -218,6 +218,62 @@ def importar_app_com_ambiente(monkeypatch):
         health_state.set_ready(ready_antes)
 
 
+def _nomes_dos_middlewares(mcp) -> list:
+    """Classes dos middlewares MCP do servidor, do mais externo ao mais interno.
+
+    O `fastmcp` acrescenta os próprios (ex.: `DereferenceRefsMiddleware`) depois
+    dos que o `create_app()` passa; o teste olha só os nossos.
+    """
+    return [
+        type(middleware).__name__
+        for middleware in mcp.middleware
+        if type(middleware).__module__.startswith("src.")
+    ]
+
+
+def test_contexto_de_request_e_anexado_mesmo_sem_tracing(importar_app_com_ambiente):
+    """CHATR-148: o `RequestContextMiddleware` não depende do OTel estar de pé.
+
+    No CI o endpoint OTLP não está configurado, então `setup_tracing()` devolve
+    False — e o middleware tem de estar lá do mesmo jeito. `IS_LOCAL=false`
+    explícito: um `src/config/.env` local com `IS_LOCAL=true` trocaria o
+    `FastMCP` por um que não tem middleware.
+    """
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+
+    mcp = app_module.create_app()
+
+    assert _nomes_dos_middlewares(mcp) == ["RequestContextMiddleware"]
+
+
+def test_contexto_de_request_vem_antes_do_tracing(
+    importar_app_com_ambiente, monkeypatch
+):
+    """O primeiro da lista é o mais externo: o span já nasce vendo o contexto."""
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    monkeypatch.setattr(app_module, "setup_tracing", lambda: True)
+
+    mcp = app_module.create_app()
+
+    assert _nomes_dos_middlewares(mcp) == [
+        "RequestContextMiddleware",
+        "ToolCallTracingMiddleware",
+    ]
+
+
+def test_execucao_local_sobe_com_o_sdk_que_nao_tem_middleware(
+    importar_app_com_ambiente,
+):
+    """`mcp.server.fastmcp.FastMCP` não aceita `middleware=`: passá-lo derrubaria
+    o import. Localmente o contexto de request simplesmente não é populado."""
+    app_module = importar_app_com_ambiente(IS_LOCAL="true", EXCLUDED_TOOLS="")
+
+    mcp = app_module.create_app()
+
+    assert type(mcp).__module__.startswith("mcp.server.fastmcp")
+    assert not hasattr(mcp, "middleware")
+
+
 async def _laco_parado():
     """Substitui um laço de background: fica vivo até ser cancelado."""
     await asyncio.Event().wait()

@@ -3,16 +3,15 @@
 O módulo era coberto apenas de forma indireta por `test_main.py`, que mocka
 `src.observability.tracing` inteiro — nem `setup_tracing()` nem o middleware
 tinham cobertura real. Como o alerta de taxa de erro depende dos atributos de
-Resource montados aqui, e a correlação entre tool call e query depende do
-`run_in_executor_with_context`, os dois precisam de teste próprio.
+Resource montados aqui, e o middleware é o que abre o span da tool call, os dois
+precisam de teste próprio. O `run_in_executor_with_context` mora em
+`src/utils/executor.py` (CHATR-148) e tem os testes em `test_executor.py`.
 """
-
-import asyncio
-import contextvars
 
 import pytest
 
 import src.observability.tracing as tracing
+from src.middleware.request_context import RequestContextMiddleware
 
 
 @pytest.fixture
@@ -282,75 +281,6 @@ def test_wrappers_publicos_delegam_a_instancia_do_processo(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Propagação de contexto para o executor
-# ---------------------------------------------------------------------------
-
-
-_marcador = contextvars.ContextVar("marcador", default="ausente")
-
-
-@pytest.mark.asyncio
-async def test_run_in_executor_leva_o_contexto_para_a_thread():
-    """É o que impede o span de BigQuery de virar raiz de trace própria.
-
-    O contexto do OTel vive num `contextvar`; `run_in_executor` puro não o
-    copia, e o span aberto na thread perdia o pai — a tool lenta deixava de
-    apontar para a query que a segurou.
-    """
-    loop = asyncio.get_running_loop()
-    _marcador.set("mcp.tool_call")
-
-    visto = await tracing.run_in_executor_with_context(
-        loop, None, lambda: _marcador.get()
-    )
-
-    assert visto == "mcp.tool_call"
-
-
-@pytest.mark.asyncio
-async def test_run_in_executor_repassa_argumentos_posicionais():
-    loop = asyncio.get_running_loop()
-
-    resultado = await tracing.run_in_executor_with_context(
-        loop, None, lambda a, b: (a, b), "query", 42
-    )
-
-    assert resultado == ("query", 42)
-
-
-@pytest.mark.asyncio
-async def test_run_in_executor_propaga_excecao_da_thread():
-    loop = asyncio.get_running_loop()
-
-    def _explode():
-        raise ValueError("falha na thread")
-
-    with pytest.raises(ValueError, match="falha na thread"):
-        await tracing.run_in_executor_with_context(loop, None, _explode)
-
-
-# ---------------------------------------------------------------------------
-# _extract_user_id
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "argumentos,esperado",
-    [
-        (None, "unknown"),
-        ({}, "unknown"),
-        ({"user_id": ""}, "unknown"),
-        ({"user_id": None}, "unknown"),
-        ({"outro": "x"}, "unknown"),
-        ({"user_id": "5521999999999"}, "5521999999999"),
-        ({"user_id": 123}, "123"),
-    ],
-)
-def test_extract_user_id(argumentos, esperado):
-    assert tracing._extract_user_id(argumentos) == esperado
-
-
-# ---------------------------------------------------------------------------
 # Middleware
 # ---------------------------------------------------------------------------
 
@@ -360,6 +290,15 @@ class _ContextoFalso:
         self.message = type(
             "Mensagem", (), {"name": name, "arguments": arguments or {}}
         )()
+
+
+async def _com_contexto_de_request(middleware, contexto, call_next):
+    """Roda `middleware` por dentro do `RequestContextMiddleware`, como no app."""
+
+    async def _proximo(ctx):
+        return await middleware.on_call_tool(ctx, call_next)
+
+    return await RequestContextMiddleware().on_call_tool(contexto, _proximo)
 
 
 @pytest.mark.asyncio
@@ -387,17 +326,36 @@ async def test_middleware_registra_sucesso(monkeypatch):
         return "ok"
 
     contexto = _ContextoFalso(
-        name="equipments_instructions", arguments={"user_id": "5521999999999"}
+        name="equipments_instructions", arguments={"user_id": "usuario-sintetico-001"}
     )
     middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
-    resultado = await middleware.on_call_tool(contexto, _call_next)
+    resultado = await _com_contexto_de_request(middleware, contexto, _call_next)
 
     span = tracer.spans["mcp.tool_call"][0]
     assert resultado == "ok"
     assert span.attrs["mcp.tool.name"] == "equipments_instructions"
-    assert span.attrs["mcp.tool.user_id"] == "5521999999999"
+    assert span.attrs["mcp.tool.user_id"] == "usuario-sintetico-001"
     assert span.attrs["mcp.tool.success"] is True
     assert span.status.status_code is tracing.StatusCode.OK
+
+
+@pytest.mark.asyncio
+async def test_span_le_o_user_id_do_contextvar_e_nao_dos_argumentos(monkeypatch):
+    """A extração própria do tracing saiu (CHATR-148): quem publica o usuário é o
+    `RequestContextMiddleware`. Sem ele à frente, o atributo é `unknown` mesmo
+    com `user_id` nos argumentos da tool."""
+    tracer = _TracerFalso()
+    monkeypatch.setattr(tracing, "get_tracer", lambda: tracer)
+
+    async def _call_next(_ctx):
+        return "ok"
+
+    contexto = _ContextoFalso(arguments={"user_id": "usuario-sintetico-001"})
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
+    await middleware.on_call_tool(contexto, _call_next)
+
+    span = tracer.spans["mcp.tool_call"][0]
+    assert span.attrs["mcp.tool.user_id"] == "unknown"
 
 
 @pytest.mark.asyncio

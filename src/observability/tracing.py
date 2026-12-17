@@ -13,12 +13,9 @@ tracing fica desabilitado e a aplicação continua funcionando normalmente
 
 from __future__ import annotations
 
-import asyncio
-import contextvars
 import time
-from concurrent.futures import Executor, Future
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable, Generator, Sequence, TypeVar
+from typing import Any, Generator, Sequence
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mcp.types import CallToolRequestParams
@@ -34,13 +31,12 @@ from opentelemetry.sdk.trace.export import (
 from opentelemetry.trace import Status, StatusCode
 
 import src.config.env as env
+from src.middleware.request_context import get_user_id
 from src.observability import metrics
 from src.utils.log import logger
 
 # Nome do tracer usado em toda a aplicação para spans de tool call.
 _TRACER_NAME = "app-mcp-server"
-
-_T = TypeVar("_T")
 
 # Atributos do evento `exception` (convenção semântica do OTel) que podem ir ao
 # backend: o tipo e se a exceção escapou do span. `exception.message` e
@@ -305,44 +301,6 @@ def traced_stage(name: str) -> Generator[trace.Span, None, None]:
             span.set_status(Status(StatusCode.OK))
 
 
-def run_in_executor_with_context(
-    loop: asyncio.AbstractEventLoop,
-    executor: Executor | None,
-    func: Callable[..., _T],
-    *args: Any,
-) -> Future[_T]:
-    """`loop.run_in_executor` que leva o contexto OTel junto para a thread.
-
-    O span corrente do OpenTelemetry vive num `contextvar`, e
-    `run_in_executor` executa a função numa thread do pool sem copiar o
-    contexto do chamador. O efeito é que todo span aberto dentro do executor
-    (`bigquery.query`, `bigquery.save_response`, …) nascia como raiz de um
-    trace próprio em vez de filho do `mcp.tool_call` que o originou: os spans
-    existiam, com duração e status, mas não havia como ir da tool lenta até a
-    query que a segurou.
-
-    `contextvars.copy_context()` tira um retrato do contexto aqui, do lado do
-    event loop, e `ctx.run(...)` o restaura dentro da thread — que é
-    exatamente o que `asyncio.to_thread` faz. Não usamos `to_thread` direto
-    porque ele não aceita escolher o executor, e as leituras de BigQuery
-    rodam num pool dedicado (ver `_get_read_executor`).
-    """
-    ctx = contextvars.copy_context()
-    return loop.run_in_executor(executor, lambda: ctx.run(func, *args))
-
-
-def _extract_user_id(arguments: dict[str, Any] | None) -> str:
-    """Extrai `user_id` dos argumentos de uma chamada de tool, com fallback.
-
-    Segue a mesma convenção usada em `src/utils/error_interceptor.py`
-    (`extract_user_id` lambdas): tenta a chave `user_id` explicitamente e
-    cai para `"unknown"` se ausente.
-    """
-    if not arguments:
-        return "unknown"
-    return str(arguments.get("user_id") or "unknown")
-
-
 class ToolCallTracingMiddleware(Middleware):
     """Middleware do FastMCP que instrumenta cada chamada de tool.
 
@@ -350,8 +308,11 @@ class ToolCallTracingMiddleware(Middleware):
     habilitado sem o outro, dependendo do que `setup_tracing()`/
     `setup_metrics()` conseguiram configurar):
 
-    - Trace: um span `mcp.tool_call` com atributos de nome, usuário
-      (melhor esforço; ver `_extract_user_id`) e sucesso/falha.
+    - Trace: um span `mcp.tool_call` com atributos de nome, usuário e
+      sucesso/falha. O usuário vem do `ContextVar` que o
+      `RequestContextMiddleware` publica (`get_user_id()`), por isso aquele
+      middleware precisa ficar à frente deste na cadeia; sem ele o atributo é
+      `"unknown"`.
     - Métricas de baixa cardinalidade (`src.observability.metrics`):
       contagem, duração e trabalho-em-andamento por `mcp.tool.name` +
       `status`, e latência/falha de dependência quando aplicável — nunca o
@@ -399,9 +360,8 @@ class ToolCallTracingMiddleware(Middleware):
 
         with metrics.track_active_tool_call(tool_name), span_context as span:
             if span is not None:
-                user_id = _extract_user_id(context.message.arguments)
                 span.set_attribute("mcp.tool.name", tool_name)
-                span.set_attribute("mcp.tool.user_id", user_id)
+                span.set_attribute("mcp.tool.user_id", get_user_id())
 
             try:
                 result = await call_next(context)
