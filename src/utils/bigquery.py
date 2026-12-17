@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import google.auth
 from google.cloud import bigquery
+from google.cloud.bigquery.retry import DEFAULT_RETRY
 from google.api_core.exceptions import (
     ClientError,
     GoogleAPIError,
@@ -358,7 +359,8 @@ def _start_batch_flush_thread() -> None:
 def _stop_batch_flush_thread() -> None:
     """Sinaliza a parada do laço e faz o flush final, síncrono.
 
-    `max_retries=1` no flush de encerramento é deliberado: aqui o orçamento não
+    `max_retries=1` com `requisicao_unica=True` (que desliga também o retry da
+    lib do BigQuery) no flush de encerramento é deliberado: aqui o orçamento não
     é "conseguir escrever", é "não estourar o `terminationGracePeriod`". Uma
     tentativa que falha cai imediatamente na DLQ, que é recuperável; insistir
     com backoff arriscaria o SIGKILL no meio do caminho e aí não sobraria nem a
@@ -376,6 +378,7 @@ def _stop_batch_flush_thread() -> None:
             max_retries=1,
             initial_delay=0.0,
             timeout=float(getattr(env, "BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS", 5.0)),
+            requisicao_unica=True,
         )
     except Exception:
         pass
@@ -762,6 +765,7 @@ def _insert_rows_json_raw(
     max_retries: int = 3,
     initial_delay: float = 0.5,
     timeout: float = None,
+    requisicao_unica: bool = False,
 ) -> None:
     """Insere no BigQuery com backoff exponencial e propaga a falha.
 
@@ -774,6 +778,20 @@ def _insert_rows_json_raw(
     pelo flush de encerramento, que roda dentro do handler de sinal: uma
     chamada pendurada ali segura o processo até o SIGKILL, que é exatamente a
     perda que a DLQ existe para evitar.
+
+    E ele sozinho não é teto (CHATR-499): vale por requisição HTTP, e o retry
+    padrão da lib repete a requisição por até 10 minutos. Por isso o `retry` vai
+    sempre explícito:
+
+    - na operação normal, o retry da lib continua, limitado ao mesmo `timeout`.
+      Uma tentativa nossa dura no máximo o `timeout` mais a última requisição;
+    - com `requisicao_unica=True` (o flush de encerramento), a lib não repete
+      nada: falhou, vai para a DLQ.
+
+    Os `insertId` são gerados uma vez, fora do laço. Sem isso a lib sorteia
+    novos a cada chamada, e uma tentativa que o BigQuery gravou mas não
+    confirmou a tempo seria duplicada pela seguinte. A deduplicação do BigQuery
+    é de melhor esforço e dura cerca de um minuto: reduz duplicata, não a exclui.
     """
     if not json_data:
         return
@@ -782,13 +800,19 @@ def _insert_rows_json_raw(
         timeout = float(getattr(env, "BIGQUERY_WRITE_TIMEOUT_SECONDS", 10.0))
 
     client = get_bigquery_client()
+    retry_da_lib = None if requisicao_unica else DEFAULT_RETRY.with_timeout(timeout)
+    row_ids = [str(uuid.uuid4()) for _ in json_data]
     last_exception = None
 
     for attempt in range(1, max_retries + 1):
         try:
             _bump_metric("insert_calls")
             errors = client.insert_rows_json(
-                table_full_name, json_data, timeout=timeout
+                table_full_name,
+                json_data,
+                row_ids=row_ids,
+                retry=retry_da_lib,
+                timeout=timeout,
             )
             if not errors:
                 _bump_metric("rows_written", len(json_data))
@@ -820,9 +844,12 @@ def insert_rows_json_with_retry_and_dlq(
     max_retries: int = 3,
     initial_delay: float = 0.5,
     timeout: float = None,
+    requisicao_unica: bool = False,
 ) -> None:
     """
     Inserts rows into BigQuery with exponential backoff retries and Dead-Letter Queue (DLQ) fallback.
+
+    `requisicao_unica` desliga o retry da lib — ver `_insert_rows_json_raw`.
     """
     try:
         _insert_rows_json_raw(
@@ -831,6 +858,7 @@ def insert_rows_json_with_retry_and_dlq(
             max_retries=max_retries,
             initial_delay=initial_delay,
             timeout=timeout,
+            requisicao_unica=requisicao_unica,
         )
     except Exception as e:
         _persist_to_dlq(table_full_name, json_data, str(e))
@@ -906,13 +934,14 @@ def flush_bigquery_batch_buffer(
     max_retries: int = 3,
     initial_delay: float = 0.5,
     timeout: float = None,
+    requisicao_unica: bool = False,
 ) -> None:
     """
     Flushes pending rows in the batch buffer to BigQuery.
     If table_full_name is specified, flushes only that table. Otherwise flushes all tables.
 
-    `max_retries`/`initial_delay` existem para o flush de encerramento, que
-    troca insistência por prazo — ver `_stop_batch_flush_thread`.
+    `max_retries`/`initial_delay`/`requisicao_unica` existem para o flush de
+    encerramento, que troca insistência por prazo — ver `_stop_batch_flush_thread`.
     """
     tables_to_flush = {}
     if not _batch_buffer_lock.acquire(timeout=_BUFFER_LOCK_TIMEOUT_SECONDS):
@@ -946,6 +975,7 @@ def flush_bigquery_batch_buffer(
                 max_retries=max_retries,
                 initial_delay=initial_delay,
                 timeout=timeout,
+                requisicao_unica=requisicao_unica,
             )
         except Exception as e:
             logger.error(f"Erro ao descarregar buffer em lote para {tbl}: {e}")
