@@ -1,11 +1,12 @@
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Callable, List
+from typing import Dict, Any, Callable, List, TypeVar
 import os
 from functools import wraps
 import traceback
 import inspect
 
 from langgraph.graph import StateGraph
+from pydantic import BaseModel, ValidationError
 
 from src.tools.multi_step_service.core.models import ServiceState, AgentResponse
 
@@ -234,6 +235,68 @@ def _traceback_sem_mensagem(erro: BaseException) -> str:
     return "".join(partes)
 
 
+def _mensagem_de_validacao(erro: ValidationError) -> str:
+    """Orientação ao agente para uma entrada recusada pelo payload (CHATR-494).
+
+    Usa só a mensagem que o próprio validador escreveu (`ValueError` dentro de
+    um `field_validator`) ou um texto genérico com o nome do campo. Nunca o
+    `str(erro)` do pydantic, que repete o valor digitado (`input_value`) e
+    aponta para `errors.pydantic.dev`.
+    """
+    partes = []
+    for detalhe in erro.errors(include_url=False, include_input=False):
+        campo = ".".join(str(parte) for parte in detalhe.get("loc", ())) or "entrada"
+        causa = (detalhe.get("ctx") or {}).get("error")
+        if detalhe.get("type") == "value_error" and causa is not None:
+            partes.append(str(causa))
+        elif detalhe.get("type") == "missing":
+            partes.append(f"Informe o campo '{campo}'.")
+        else:
+            partes.append(f"Valor inválido para o campo '{campo}'.")
+    return " ".join(partes) or "Entrada inválida."
+
+
+def _resumo_de_validacao(erro: ValidationError) -> str:
+    """Campo e tipo de cada recusa, para o log: sem valor nem mensagem."""
+    return ", ".join(
+        f"{'.'.join(str(parte) for parte in detalhe.get('loc', ())) or '-'}"
+        f"={detalhe.get('type')}"
+        for detalhe in erro.errors(include_url=False, include_input=False)
+    )
+
+
+class EntradaInvalidaError(Exception):
+    """Payload do cidadão recusado pelo modelo do passo (CHATR-494).
+
+    Separa "o cidadão digitou algo fora do formato" de falha do sistema: o
+    `handle_errors` trata esta exceção como WARNING, sem traceback, e devolve
+    ao agente só a orientação. Carrega apenas textos já sem o valor digitado;
+    a `ValidationError` original (cujo `str` repete o `input_value`) não fica
+    encadeada.
+    """
+
+    def __init__(self, erro: ValidationError) -> None:
+        self.orientacao = _mensagem_de_validacao(erro)
+        self.resumo = f"{erro.title}: {_resumo_de_validacao(erro)}"
+        super().__init__(self.orientacao)
+
+
+M = TypeVar("M", bound=BaseModel)
+
+
+def validar_payload(modelo: type[M], payload: Dict[str, Any]) -> M:
+    """`modelo.model_validate(payload)` que recusa com `EntradaInvalidaError`.
+
+    Use só para o payload que vem do cidadão. Dado de API externa continua com
+    `model_validate` direto: ali uma `ValidationError` é falha do sistema e
+    precisa do ERROR com traceback.
+    """
+    try:
+        return modelo.model_validate(payload)
+    except ValidationError as erro:
+        raise EntradaInvalidaError(erro) from None
+
+
 def handle_errors(node_func: Callable) -> Callable:
     """
     Decorator para envolver nós assíncronos do grafo com tratamento de exceções.
@@ -252,6 +315,20 @@ def handle_errors(node_func: Callable) -> Callable:
     async def wrapper(instance, state: ServiceState) -> ServiceState:
         try:
             return await node_func(instance, state)
+        except EntradaInvalidaError as e:
+            # Entrada recusada pelo payload: é o cidadão digitando algo fora do
+            # formato (CPF no lugar da inscrição), não falha do sistema.
+            # WARNING sem traceback e sem valor; o agente recebe uma orientação
+            # para pedir o dado de novo (CHATR-494).
+            logger.warning(
+                f"Entrada inválida em {state.service_name}.{node_func.__name__} "
+                f"({e.resumo})"
+            )
+            response = state.agent_response or AgentResponse()
+            response.error_message = e.orientacao
+            state.agent_response = response
+            state.status = "error"
+            return state
         except Exception as e:
             traceback_str = _traceback_sem_mensagem(e)
             logger.error(

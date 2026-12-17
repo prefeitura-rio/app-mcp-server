@@ -14,6 +14,7 @@ from src.tools.multi_step_service.core import (
     BaseWorkflow,
     ServiceState,
     handle_errors,
+    validar_payload,
 )
 
 from src.tools.multi_step_service.workflows.iptu_pagamento.core.models import (
@@ -146,7 +147,7 @@ class IPTUWorkflow(BaseWorkflow):
     ) -> ServiceState:
         """Coleta a inscrição imobiliária do usuário."""
         if "inscricao_imobiliaria" in state.payload:
-            validated_data = InscricaoImobiliariaPayload.model_validate(state.payload)
+            validated_data = validar_payload(InscricaoImobiliariaPayload, state.payload)
             inscricao_clean = validated_data.inscricao_imobiliaria
             # ANTES de salvar a inscrição, valida consultando dados do imóvel.
             # Os logs deste passo não levam a inscrição nem os dados do imóvel
@@ -210,7 +211,7 @@ class IPTUWorkflow(BaseWorkflow):
         endereco = state.data.get("endereco")
         proprietario = state.data.get("proprietario")
         if "ano_exercicio" in state.payload:
-            validated_data = EscolhaAnoPayload.model_validate(state.payload)
+            validated_data = validar_payload(EscolhaAnoPayload, state.payload)
             state.data["ano_exercicio"] = validated_data.ano_exercicio
             state.agent_response = None
             return state
@@ -523,7 +524,9 @@ class IPTUWorkflow(BaseWorkflow):
 
         # Processa payload se presente
         if "cotas_escolhidas" in state.payload:
-            validated_data = EscolhaCotasParceladasPayload.model_validate(state.payload)
+            validated_data = validar_payload(
+                EscolhaCotasParceladasPayload, state.payload
+            )
             cotas_escolhidas = validated_data.cotas_escolhidas
 
             # Validação: Verifica se alguma cota escolhida está paga
@@ -698,7 +701,7 @@ class IPTUWorkflow(BaseWorkflow):
             )
             return state
 
-        validated_data = ConfirmacaoDadosPayload.model_validate(state.payload)
+        validated_data = validar_payload(ConfirmacaoDadosPayload, state.payload)
         if not validated_data.confirmacao:
             state.agent_response = AgentResponse(
                 description=IPTUMessageTemplates.dados_nao_confirmados(),

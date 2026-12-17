@@ -45,8 +45,12 @@ class InscricaoImobiliariaPayload(BaseModel):
             clean_inscricao = clean_inscricao.zfill(INSCRICAO_MAX_LENGTH)
 
         if len(clean_inscricao) > INSCRICAO_MAX_LENGTH:
+            # Volta ao agente como orientação (CHATR-494): quase sempre o
+            # cidadão informou CPF (11 dígitos) ou telefone.
             raise ValueError(
-                f"Inscrição imobiliária não pode ter mais de {INSCRICAO_MAX_LENGTH} dígitos"
+                f"Inscrição imobiliária não pode ter mais de {INSCRICAO_MAX_LENGTH} "
+                "dígitos. O número informado parece um CPF ou telefone: peça a "
+                "inscrição imobiliária que aparece no carnê do IPTU."
             )
 
         return clean_inscricao

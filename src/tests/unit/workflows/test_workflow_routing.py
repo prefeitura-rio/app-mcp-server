@@ -221,6 +221,8 @@ def iptu_workflow_module(monkeypatch, service_models):
         ),
         ServiceState=service_models.ServiceState,
         handle_errors=lambda func: func,
+        # Sem o `handle_errors` real, a recusa sai como a ValidationError crua.
+        validar_payload=lambda modelo, payload: modelo.model_validate(payload),
     )
     monkeypatch.setitem(sys.modules, "src.tools.multi_step_service.core", core_module)
 
