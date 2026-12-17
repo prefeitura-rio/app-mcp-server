@@ -171,30 +171,43 @@ async def test_registro_do_redis_alimenta_o_cache_de_processo(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_redis_indisponivel_nao_derruba_a_tool(monkeypatch):
+async def test_redis_indisponivel_nao_derruba_a_tool(monkeypatch, app_context):
     """O cache de processo existe justamente para este caso.
 
     Aqui os wrappers reais de Redis voltam ao lugar (a fixture os substitui por
     dublês), porque o que está sob teste é a resiliência deles próprios: um
-    cliente que explode ao ser criado não pode escapar para quem chamou.
+    cliente que explode ao ser usado não pode escapar para quem chamou.
     """
     fonte = _instalar_fonte(monkeypatch, FonteFalsa())
     monkeypatch.setattr(cache_mod, "_ler_redis", _LER_REDIS_ORIGINAL)
     monkeypatch.setattr(cache_mod, "_gravar_redis", _GRAVAR_REDIS_ORIGINAL)
 
-    async def redis_explode():
-        raise ConnectionError("redis fora do ar")
+    class RedisFora:
+        """Cliente que existe, mas cuja conexão cai: leitura e escrita falham."""
 
-    # Importado aqui dentro, e não no topo: `_ler_redis` também resolve o
-    # cliente por import tardio, para manter este módulo leve.
-    from src.utils import bigquery as bigquery_mod
+        def __init__(self):
+            self.chamadas = []
 
-    monkeypatch.setattr(bigquery_mod, "get_async_redis_client", redis_explode)
+        async def get(self, chave):
+            self.chamadas.append(("get", chave))
+            raise ConnectionError("redis fora do ar")
+
+        async def set(self, chave, *_args, **_kwargs):
+            self.chamadas.append(("set", chave))
+            raise ConnectionError("redis fora do ar")
+
+    # `_ler_redis` e `_gravar_redis` resolvem o cliente pelo acessor, que lê do
+    # contexto: injetar ali é o que o cache de produção enxerga.
+    redis = RedisFora()
+    app_context.redis_async = redis
 
     carregado = await obter_lineup()
 
     assert fonte.chamadas == 1
     assert carregado.origem == "site"
+    # Prova que o caminho do Redis foi percorrido (leitura e escrita), e não
+    # contornado: sem isso o teste passaria mesmo sem tocar no cliente.
+    assert [op for op, _chave in redis.chamadas] == ["get", "set"]
 
 
 @pytest.mark.asyncio

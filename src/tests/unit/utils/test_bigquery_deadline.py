@@ -140,17 +140,14 @@ class _ClienteContado:
         return Job()
 
 
-def _montar(monkeypatch, alias, delay=QUERY_LENTA, redis=None, **env_extra):
+def _montar(
+    monkeypatch, app_context, alias, delay=QUERY_LENTA, redis=None, **env_extra
+):
     module = _load_bigquery_module(monkeypatch, alias, **env_extra)
     cliente = _ClienteContado(delay)
     monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
     redis = redis if redis is not None else _RedisFalso()
-
-    async def _redis_falso():
-        return redis
-
-    monkeypatch.setattr(module, "get_async_redis_client", _redis_falso)
-    monkeypatch.setattr(module, "_shutdown_read_executor", lambda: None, raising=False)
+    app_context.redis_async = redis
     return module, cliente, redis
 
 
@@ -171,7 +168,7 @@ async def _medir(module, **kwargs):
 
 
 @pytest.mark.asyncio
-async def test_concorrentes_na_mesma_chave_respeitam_o_teto(monkeypatch):
+async def test_concorrentes_na_mesma_chave_respeitam_o_teto(monkeypatch, app_context):
     """A regressão que motivou o teto: n chamadas, n × timeout de espera.
 
     Antes, com a query sempre estourando, cada um que esperava na fila começava
@@ -183,7 +180,7 @@ async def test_concorrentes_na_mesma_chave_respeitam_o_teto(monkeypatch):
     é separar "teto constante" de "cresce com a concorrência", não cronometrar
     a máquina do CI.
     """
-    module, _cliente, _redis = _montar(monkeypatch, "bq_deadline_teto")
+    module, _cliente, _redis = _montar(monkeypatch, app_context, "bq_deadline_teto")
 
     partes = {"cache_namespace": "eq", "cache_key_parts": {"plus8": "MESMA"}}
     resultados = await asyncio.gather(
@@ -206,7 +203,7 @@ async def test_concorrentes_na_mesma_chave_respeitam_o_teto(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_teto_nao_cresce_ao_dobrar_a_concorrencia(monkeypatch):
+async def test_teto_nao_cresce_ao_dobrar_a_concorrencia(monkeypatch, app_context):
     """O sintoma era proporcionalidade: 2× chamadas, 2× espera do último.
 
     Comparar duas concorrências no mesmo teste é o que distingue "está lento"
@@ -214,7 +211,7 @@ async def test_teto_nao_cresce_ao_dobrar_a_concorrencia(monkeypatch):
     """
 
     async def pior_caso(alias, n):
-        module, _c, _r = _montar(monkeypatch, alias)
+        module, _c, _r = _montar(monkeypatch, app_context, alias)
         partes = {"cache_namespace": "eq", "cache_key_parts": {"plus8": "MESMA"}}
         resultados = await asyncio.gather(
             *[
@@ -238,14 +235,16 @@ async def test_teto_nao_cresce_ao_dobrar_a_concorrencia(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_quem_espera_na_fila_nao_ganha_orcamento_novo(monkeypatch):
+async def test_quem_espera_na_fila_nao_ganha_orcamento_novo(monkeypatch, app_context):
     """O prazo é da chamada, não de cada etapa dela.
 
     Se a espera no lock não consumisse orçamento, o segundo da fila esperaria o
     primeiro desistir e só então começaria a contar os seus 0,5s — que é
     exatamente como o total virava n × timeout.
     """
-    module, cliente, _redis = _montar(monkeypatch, "bq_deadline_orcamento_unico")
+    module, cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_deadline_orcamento_unico"
+    )
     partes = {"cache_namespace": "eq", "cache_key_parts": {"plus8": "MESMA"}}
 
     async def leitura():
@@ -296,7 +295,7 @@ class _ClienteRetido(_ClienteContado):
 
 
 @pytest.mark.asyncio
-async def test_orcamento_esgotado_na_fila_nao_dispara_query(monkeypatch):
+async def test_orcamento_esgotado_na_fila_nao_dispara_query(monkeypatch, app_context):
     """Query cujo resultado ninguém vai esperar é só custo no BigQuery.
 
     O dono do lock segura a query até o fim do teste, então o orçamento de
@@ -307,7 +306,9 @@ async def test_orcamento_esgotado_na_fila_nao_dispara_query(monkeypatch):
     com um resíduo de prazo e submetia uma segunda query (1 falha em 4 na
     suíte inteira com cobertura).
     """
-    module, _cliente, _redis = _montar(monkeypatch, "bq_deadline_sem_query_inutil")
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_deadline_sem_query_inutil"
+    )
     cliente = _ClienteRetido()
     monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
     partes = {"cache_namespace": "eq", "cache_key_parts": {"plus8": "MESMA"}}
@@ -346,14 +347,16 @@ async def test_orcamento_esgotado_na_fila_nao_dispara_query(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_mensagem_do_estouro_cita_o_orcamento_e_nao_o_residuo(monkeypatch):
+async def test_mensagem_do_estouro_cita_o_orcamento_e_nao_o_residuo(
+    monkeypatch, app_context
+):
     """Quem lê o log quer saber o limite configurado, não quanto sobrava.
 
     Sem isso a mensagem sai com o resíduo em ponto flutuante
     ("timed out after 0.19998779099842068s"), que não diz nada a quem está
     investigando.
     """
-    module, _cliente, _redis = _montar(monkeypatch, "bq_deadline_mensagem")
+    module, _cliente, _redis = _montar(monkeypatch, app_context, "bq_deadline_mensagem")
 
     _d, erro = await _medir(
         module, query="select 1", cache_ttl_seconds=0, timeout_seconds=ORCAMENTO
@@ -369,9 +372,11 @@ async def test_mensagem_do_estouro_cita_o_orcamento_e_nao_o_residuo(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_caminho_feliz_continua_coalescendo(monkeypatch):
+async def test_caminho_feliz_continua_coalescendo(monkeypatch, app_context):
     """Com a query respondendo a tempo, o single-flight segue valendo por 1."""
-    module, cliente, _redis = _montar(monkeypatch, "bq_deadline_feliz", delay=0.05)
+    module, cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_deadline_feliz", delay=0.05
+    )
     partes = {"cache_namespace": "eq", "cache_key_parts": {"plus8": "MESMA"}}
 
     await asyncio.gather(
@@ -387,10 +392,10 @@ async def test_caminho_feliz_continua_coalescendo(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chaves_diferentes_nao_disputam_o_mesmo_prazo(monkeypatch):
+async def test_chaves_diferentes_nao_disputam_o_mesmo_prazo(monkeypatch, app_context):
     """O lock é por chave: região diferente não entra na fila da outra."""
     module, cliente, _redis = _montar(
-        monkeypatch, "bq_deadline_chaves_livres", delay=0.05
+        monkeypatch, app_context, "bq_deadline_chaves_livres", delay=0.05
     )
 
     duracoes = await asyncio.gather(
@@ -419,7 +424,9 @@ async def test_desistir_na_fila_nao_vaza_lock(monkeypatch, app_context):
     este, um vazamento no ramo de desistência só apareceria como consumo de
     memória crescendo devagar em produção.
     """
-    module, _cliente, _redis = _montar(monkeypatch, "bq_deadline_sem_vazamento")
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_deadline_sem_vazamento"
+    )
     partes = {"cache_namespace": "eq", "cache_key_parts": {"plus8": "MESMA"}}
 
     await asyncio.gather(
@@ -499,9 +506,11 @@ async def test_desistir_no_instante_da_entrega_nao_trava_a_chave(
 
 
 @pytest.mark.asyncio
-async def test_event_loop_segue_livre_com_a_fila_cheia(monkeypatch):
+async def test_event_loop_segue_livre_com_a_fila_cheia(monkeypatch, app_context):
     """A fila é de corrotinas esperando, não de threads travando o loop."""
-    module, _cliente, _redis = _montar(monkeypatch, "bq_deadline_loop_livre")
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_deadline_loop_livre"
+    )
     partes = {"cache_namespace": "eq", "cache_key_parts": {"plus8": "MESMA"}}
 
     batidas = []
@@ -555,11 +564,11 @@ class _RedisQuePendura(_RedisFalso):
 
 
 @pytest.mark.asyncio
-async def test_gravacao_lenta_nao_estoura_o_teto_da_chamada(monkeypatch):
+async def test_gravacao_lenta_nao_estoura_o_teto_da_chamada(monkeypatch, app_context):
     """O teto da chamada continua sendo o timeout configurado."""
     redis = _RedisQuePendura(atraso=QUERY_LENTA)
     module, _cliente, _ = _montar(
-        monkeypatch, "bq_deadline_write", delay=0.05, redis=redis
+        monkeypatch, app_context, "bq_deadline_write", delay=0.05, redis=redis
     )
 
     duracao, erro = await _medir(
@@ -571,7 +580,7 @@ async def test_gravacao_lenta_nao_estoura_o_teto_da_chamada(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_gravacao_abandonada_ainda_devolve_as_linhas(monkeypatch):
+async def test_gravacao_abandonada_ainda_devolve_as_linhas(monkeypatch, app_context):
     """Desistir do cache não pode custar o resultado — a query já respondeu.
 
     É o ponto em que este prazo difere do da query: lá o estouro é falha, aqui
@@ -579,7 +588,7 @@ async def test_gravacao_abandonada_ainda_devolve_as_linhas(monkeypatch):
     """
     redis = _RedisQuePendura(atraso=QUERY_LENTA)
     module, _cliente, _ = _montar(
-        monkeypatch, "bq_deadline_write_rows", delay=0.05, redis=redis
+        monkeypatch, app_context, "bq_deadline_write_rows", delay=0.05, redis=redis
     )
     monkeypatch.setattr(
         module,
@@ -596,11 +605,11 @@ async def test_gravacao_abandonada_ainda_devolve_as_linhas(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_gravacao_dentro_do_prazo_continua_acontecendo(monkeypatch):
+async def test_gravacao_dentro_do_prazo_continua_acontecendo(monkeypatch, app_context):
     """O limite não pode virar um cache que nunca grava."""
     redis = _RedisQuePendura(atraso=0.01)
     module, cliente, _ = _montar(
-        monkeypatch, "bq_deadline_write_ok", delay=0.05, redis=redis
+        monkeypatch, app_context, "bq_deadline_write_ok", delay=0.05, redis=redis
     )
 
     await module.get_bigquery_result(
@@ -612,11 +621,11 @@ async def test_gravacao_dentro_do_prazo_continua_acontecendo(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_orcamento_ja_esgotado_nem_tenta_gravar(monkeypatch):
+async def test_orcamento_ja_esgotado_nem_tenta_gravar(monkeypatch, app_context):
     """Sem prazo restante a gravação é pulada, e o span diz por quê."""
     redis = _RedisQuePendura(atraso=QUERY_LENTA)
     module, _cliente, _ = _montar(
-        monkeypatch, "bq_deadline_write_skip", delay=0.05, redis=redis
+        monkeypatch, app_context, "bq_deadline_write_skip", delay=0.05, redis=redis
     )
 
     class _Span:

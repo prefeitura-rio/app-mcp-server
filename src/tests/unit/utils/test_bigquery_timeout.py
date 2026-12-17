@@ -126,16 +126,12 @@ class _ClienteLento:
         return Job()
 
 
-def _montar(monkeypatch, alias, delay=1.0, redis=None, **env_extra):
+def _montar(monkeypatch, app_context, alias, delay=1.0, redis=None, **env_extra):
     module = _load_bigquery_module(monkeypatch, alias, **env_extra)
     cliente = _ClienteLento(delay)
     monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
     redis = redis if redis is not None else _RedisFalso()
-
-    async def _redis_falso():
-        return redis
-
-    monkeypatch.setattr(module, "get_async_redis_client", _redis_falso)
+    app_context.redis_async = redis
     return module, cliente, redis
 
 
@@ -145,9 +141,11 @@ def _montar(monkeypatch, alias, delay=1.0, redis=None, **env_extra):
 
 
 @pytest.mark.asyncio
-async def test_query_lenta_levanta_timeout_error(monkeypatch):
+async def test_query_lenta_levanta_timeout_error(monkeypatch, app_context):
     """Uma query lenta não pode prender o tool call indefinidamente."""
-    module, _cliente, _redis = _montar(monkeypatch, "bq_timeout_dispara", delay=1.0)
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_timeout_dispara", delay=1.0
+    )
 
     with pytest.raises(TimeoutError) as exc:
         await module.get_bigquery_result(
@@ -158,9 +156,11 @@ async def test_query_lenta_levanta_timeout_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_timeout_dispara_no_prazo_e_nao_espera_a_query(monkeypatch):
+async def test_timeout_dispara_no_prazo_e_nao_espera_a_query(monkeypatch, app_context):
     """O prazo é do `await`: não adianta abortar depois que a query terminou."""
-    module, _cliente, _redis = _montar(monkeypatch, "bq_timeout_prazo", delay=1.0)
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_timeout_prazo", delay=1.0
+    )
 
     inicio = time.monotonic()
     with pytest.raises(TimeoutError):
@@ -173,9 +173,11 @@ async def test_timeout_dispara_no_prazo_e_nao_espera_a_query(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_query_dentro_do_prazo_nao_estoura(monkeypatch):
+async def test_query_dentro_do_prazo_nao_estoura(monkeypatch, app_context):
     """Controle: o timeout não pode disparar em query que respondeu a tempo."""
-    module, _cliente, _redis = _montar(monkeypatch, "bq_timeout_ok", delay=0.05)
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_timeout_ok", delay=0.05
+    )
 
     assert (
         await module.get_bigquery_result(
@@ -191,9 +193,15 @@ async def test_query_dentro_do_prazo_nao_estoura(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_timeout_por_chamada_tem_precedencia_sobre_o_env(monkeypatch):
+async def test_timeout_por_chamada_tem_precedencia_sobre_o_env(
+    monkeypatch, app_context
+):
     module, _cliente, _redis = _montar(
-        monkeypatch, "bq_timeout_param", delay=0.8, BIGQUERY_TIMEOUT_SECONDS=30.0
+        monkeypatch,
+        app_context,
+        "bq_timeout_param",
+        delay=0.8,
+        BIGQUERY_TIMEOUT_SECONDS=30.0,
     )
 
     with pytest.raises(TimeoutError) as exc:
@@ -205,10 +213,14 @@ async def test_timeout_por_chamada_tem_precedencia_sobre_o_env(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_timeout_padrao_vem_do_env(monkeypatch):
+async def test_timeout_padrao_vem_do_env(monkeypatch, app_context):
     """Sem `timeout_seconds`, vale `BIGQUERY_TIMEOUT_SECONDS`."""
     module, _cliente, _redis = _montar(
-        monkeypatch, "bq_timeout_env", delay=0.8, BIGQUERY_TIMEOUT_SECONDS=0.2
+        monkeypatch,
+        app_context,
+        "bq_timeout_env",
+        delay=0.8,
+        BIGQUERY_TIMEOUT_SECONDS=0.2,
     )
 
     with pytest.raises(TimeoutError) as exc:
@@ -218,7 +230,7 @@ async def test_timeout_padrao_vem_do_env(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_timeout_e_repassado_ao_result_do_bigquery(monkeypatch):
+async def test_timeout_e_repassado_ao_result_do_bigquery(monkeypatch, app_context):
     """Sem isso a thread do executor ficaria ocupada até a query acabar sozinha.
 
     O `asyncio.wait_for` libera o `await`, mas não cancela a thread — quem
@@ -230,7 +242,9 @@ async def test_timeout_e_repassado_ao_result_do_bigquery(monkeypatch):
     comportamento antigo, em que cada etapa recebia o prazo cheio e o total
     podia passar de várias vezes o configurado.
     """
-    module, cliente, _redis = _montar(monkeypatch, "bq_timeout_repasse", delay=0.01)
+    module, cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_timeout_repasse", delay=0.01
+    )
 
     await module.get_bigquery_result(
         "select 1", cache_ttl_seconds=0, timeout_seconds=7.5
@@ -242,7 +256,7 @@ async def test_timeout_e_repassado_ao_result_do_bigquery(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_timeout_repassado_ao_criar_o_job(monkeypatch):
+async def test_timeout_repassado_ao_criar_o_job(monkeypatch, app_context):
     """`client.query()` também precisa de prazo, não só o `.result()`.
 
     São duas chamadas HTTP distintas: uma cria o job, a outra espera ele
@@ -250,7 +264,9 @@ async def test_timeout_repassado_ao_criar_o_job(monkeypatch):
     no pool de leitura para sempre — o chamador era liberado pelo `wait_for`,
     mas a thread não voltava.
     """
-    module, cliente, _redis = _montar(monkeypatch, "bq_timeout_submissao", delay=0.01)
+    module, cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_timeout_submissao", delay=0.01
+    )
 
     await module.get_bigquery_result(
         "select 1", cache_ttl_seconds=0, timeout_seconds=7.5
@@ -265,9 +281,11 @@ async def test_timeout_repassado_ao_criar_o_job(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_event_loop_continua_rodando_durante_a_query(monkeypatch):
+async def test_event_loop_continua_rodando_durante_a_query(monkeypatch, app_context):
     """A query é síncrona; se rodasse no loop, travaria o processo inteiro."""
-    module, _cliente, _redis = _montar(monkeypatch, "bq_timeout_loop", delay=0.5)
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_timeout_loop", delay=0.5
+    )
 
     batidas = 0
 
@@ -285,9 +303,13 @@ async def test_event_loop_continua_rodando_durante_a_query(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_outras_tarefas_avancam_enquanto_uma_espera_o_timeout(monkeypatch):
+async def test_outras_tarefas_avancam_enquanto_uma_espera_o_timeout(
+    monkeypatch, app_context
+):
     """Durante o timeout de uma requisição, as outras não podem ficar reféns."""
-    module, _cliente, _redis = _montar(monkeypatch, "bq_timeout_loop_2", delay=0.8)
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_timeout_loop_2", delay=0.8
+    )
 
     async def travada():
         with pytest.raises(TimeoutError):
@@ -311,9 +333,11 @@ async def test_outras_tarefas_avancam_enquanto_uma_espera_o_timeout(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_timeout_nao_grava_nada_no_cache(monkeypatch):
+async def test_timeout_nao_grava_nada_no_cache(monkeypatch, app_context):
     """Query que não terminou não tem resultado: nada a cachear."""
-    module, _cliente, redis = _montar(monkeypatch, "bq_timeout_sem_cache", delay=0.8)
+    module, _cliente, redis = _montar(
+        monkeypatch, app_context, "bq_timeout_sem_cache", delay=0.8
+    )
 
     with pytest.raises(TimeoutError):
         await module.get_bigquery_result(
@@ -326,7 +350,9 @@ async def test_timeout_nao_grava_nada_no_cache(monkeypatch):
 @pytest.mark.asyncio
 async def test_timeout_libera_o_lock_de_single_flight(monkeypatch, app_context):
     """Chave travada para sempre transformaria um timeout em pane permanente."""
-    module, _cliente, _redis = _montar(monkeypatch, "bq_timeout_lock", delay=0.8)
+    module, _cliente, _redis = _montar(
+        monkeypatch, app_context, "bq_timeout_lock", delay=0.8
+    )
 
     with pytest.raises(TimeoutError):
         await module.get_bigquery_result(
@@ -338,15 +364,11 @@ async def test_timeout_libera_o_lock_de_single_flight(monkeypatch, app_context):
 
 
 @pytest.mark.asyncio
-async def test_apos_timeout_a_chave_volta_a_ser_consultavel(monkeypatch):
+async def test_apos_timeout_a_chave_volta_a_ser_consultavel(monkeypatch, app_context):
     """A requisição seguinte tem de conseguir tentar de novo."""
     module = _load_bigquery_module(monkeypatch, "bq_timeout_recupera")
     redis = _RedisFalso()
-
-    async def _redis_falso():
-        return redis
-
-    monkeypatch.setattr(module, "get_async_redis_client", _redis_falso)
+    app_context.redis_async = redis
 
     monkeypatch.setattr(module, "get_bigquery_client", lambda: _ClienteLento(0.8))
     with pytest.raises(TimeoutError):

@@ -70,6 +70,9 @@ def _load_bigquery_module(monkeypatch, alias: str, **env_extra):
         "GOOGLE_BIGQUERY_PAGE_SIZE": 100,
         "BIGQUERY_TIMEOUT_SECONDS": 10.0,
         "BIGQUERY_CACHE_TTL_SECONDS": 3600,
+        # Sem Redis: `get_async_redis_client()` devolve None, e a leitura vai
+        # direto ao BigQuery. Estes testes tratam de erro e prazo, não de cache.
+        "REDIS_URL": None,
     }
     valores.update(env_extra)
     env_module = types.SimpleNamespace(**valores)
@@ -142,11 +145,6 @@ def _montar(monkeypatch, alias, cliente=None, **env_extra):
     module = _load_bigquery_module(monkeypatch, alias, **env_extra)
     cliente = cliente if cliente is not None else _Cliente()
     monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
-
-    async def _sem_redis():
-        return None
-
-    monkeypatch.setattr(module, "get_async_redis_client", _sem_redis)
     return module, cliente
 
 
