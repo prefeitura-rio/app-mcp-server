@@ -58,4 +58,8 @@ if __name__ == "__main__":
             path=DELEGATED_PATH,
             middleware=http_middleware,
             stateless_http=env.MCP_STATELESS_HTTP,
+            # Espera pelas requisições em andamento no SIGTERM (CHATR-493). O
+            # fastmcp fixa 2s se ninguém disser nada; o valor vem do ambiente
+            # para acompanhar o orçamento de encerramento do manifesto.
+            uvicorn_config={"timeout_graceful_shutdown": env.SHUTDOWN_GRACE_SECONDS},
         )

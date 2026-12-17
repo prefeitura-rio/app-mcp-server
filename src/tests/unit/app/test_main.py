@@ -20,13 +20,16 @@ PROJECT_ROOT = Path(__file__).resolve().parents[4]
 MAIN_PATH = PROJECT_ROOT / "src" / "main.py"
 
 
-def run_main_with_env(monkeypatch, is_local: bool, tracing: bool = False):
+def run_main_with_env(
+    monkeypatch, is_local: bool, tracing: bool = False, shutdown_grace: float = 2.0
+):
     app_module = types.ModuleType("src.app")
     app_module.mcp = Mock()
 
     env_module = types.ModuleType("src.config.env")
     env_module.IS_LOCAL = is_local
     env_module.MCP_STATELESS_HTTP = not is_local
+    env_module.SHUTDOWN_GRACE_SECONDS = shutdown_grace
 
     src_pkg = types.ModuleType("src")
     src_pkg.__path__ = [str(PROJECT_ROOT / "src")]
@@ -73,10 +76,21 @@ def test_main_runs_streamable_http_when_not_local(monkeypatch):
         port=80,
         path="/mcp",
         stateless_http=True,
+        uvicorn_config={"timeout_graceful_shutdown": 2.0},
     )
     # Fora do modo local, as rotas HTTP próprias ganham o guard que nega por
     # padrão (sem tracing, é o único middleware).
     assert [m.cls.__name__ for m in middleware] == ["RequireAuthenticatedByDefault"]
+
+
+def test_espera_do_encerramento_vem_do_ambiente(monkeypatch):
+    """CHATR-493: a uvicorn espera as requisições em andamento pelo tempo
+    configurado, em vez dos 2s fixos do fastmcp."""
+    mcp, _ = run_main_with_env(monkeypatch, is_local=False, shutdown_grace=30.0)
+
+    assert mcp.run.call_args.kwargs["uvicorn_config"] == {
+        "timeout_graceful_shutdown": 30.0
+    }
 
 
 def test_com_tracing_o_401_do_guard_tambem_gera_span(monkeypatch):
