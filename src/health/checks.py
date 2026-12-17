@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from src.context import get_app_context
 from src.health import preflight
@@ -112,6 +113,10 @@ async def check_bigquery() -> CheckStatus:
     return CheckStatus.UP
 
 
+#: Abaixo do `timeout_s` de `keycloak_jwks` em `register_default_checks`.
+JWKS_PROBE_TIMEOUT_S = 1.5
+
+
 async def check_keycloak_jwks() -> CheckStatus:
     """Confirma que o JWKS do Keycloak está acessível.
 
@@ -119,19 +124,40 @@ async def check_keycloak_jwks() -> CheckStatus:
     para os tokens estáticos de `VALID_TOKENS`.
     """
     from src.config import env
+    from src.middleware.keycloak_verifier import parse_keycloak_realms
 
-    if not (env.KEYCLOAK_JWKS_URI and env.KEYCLOAK_ISSUER):
+    try:
+        realms = parse_keycloak_realms(env.KEYCLOAK_ISSUER, env.KEYCLOAK_JWKS_URI)
+    except ValueError as exc:
+        # Com a configuração inválida o JWT fica desligado para todos os realms
+        # (`src/app.py`): é um 401 para todo cliente OAuth, então aparece como
+        # DOWN, não como SKIPPED. A mensagem só cita contagens.
+        raise HealthCheckError(f"configuração inválida: {exc}") from None
+    if not realms:
         return CheckStatus.SKIPPED
 
     # httpx puro em vez do `InterceptedHTTPClient`: um probe que falha a cada
     # 30s não deve inundar o error interceptor.
     import httpx
 
-    async with httpx.AsyncClient(timeout=2.0) as client:
-        response = await client.get(env.KEYCLOAK_JWKS_URI)
+    # Um JWKS por realm (CHATR-497), em paralelo. O timeout do httpx fica
+    # abaixo dos 2s do check no registro: assim um realm pendurado vira falha
+    # com o host, em vez de o `wait_for` do registro cortar tudo como timeout.
+    async with httpx.AsyncClient(timeout=JWKS_PROBE_TIMEOUT_S) as client:
+        respostas = await asyncio.gather(
+            *(client.get(realm.jwks_uri) for realm in realms),
+            return_exceptions=True,
+        )
 
-    if response.status_code != 200:
-        raise HealthCheckError(f"jwks respondeu HTTP {response.status_code}")
+    falhas = []
+    for realm, resposta in zip(realms, respostas):
+        host = urlsplit(realm.jwks_uri).netloc
+        if isinstance(resposta, Exception):
+            falhas.append(f"{host}: {type(resposta).__name__}")
+        elif resposta.status_code != 200:
+            falhas.append(f"{host}: HTTP {resposta.status_code}")
+    if falhas:
+        raise HealthCheckError("jwks indisponível (" + "; ".join(falhas) + ")")
     return CheckStatus.UP
 
 

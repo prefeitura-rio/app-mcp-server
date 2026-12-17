@@ -17,10 +17,10 @@ Authorization: Bearer <token>
         ▼
 HybridTokenVerifier (src/middleware/hybrid_verifier.py)
         │
-        ├─► KEYCLOAK_ISSUER configurado? ── não ──► pula direto pro fallback
+        ├─► `iss` do token é um dos KEYCLOAK_ISSUER? ── não ──► pula direto pro fallback
         │           │ sim
         │           ▼
-        │   Valida assinatura via JWKS do Keycloak (JWTVerifier nativo do FastMCP)
+        │   Valida assinatura via JWKS daquele realm (JWTVerifier nativo do FastMCP)
         │   + confere `iss`, `exp`
         │   + confere `azp` contra KEYCLOAK_TRUSTED_CLIENTS (AzpConstrainedJWTVerifier)
         │           │
@@ -56,11 +56,26 @@ Não é necessário Redis para esse modo stateless básico. O Redis plug-and-pla
 
 | Variável | Obrigatória | Descrição |
 |---|---|---|
-| `KEYCLOAK_JWKS_URI` | Só se for usar OAuth | URL do endpoint JWKS do Keycloak, usado para validar a assinatura do JWT. Formato padrão: `<issuer>/protocol/openid-connect/certs`. |
-| `KEYCLOAK_ISSUER` | Só se for usar OAuth | URL do issuer (realm) do Keycloak. Deve bater exatamente com o claim `iss` dos tokens emitidos. |
+| `KEYCLOAK_JWKS_URI` | Só se for usar OAuth | URL do endpoint JWKS do Keycloak, usado para validar a assinatura do JWT. Formato padrão: `<issuer>/protocol/openid-connect/certs`. Aceita uma lista separada por vírgula, pareada por posição com `KEYCLOAK_ISSUER`. |
+| `KEYCLOAK_ISSUER` | Só se for usar OAuth | URL do issuer (realm) do Keycloak. Deve bater exatamente com o claim `iss` dos tokens emitidos. Aceita uma lista separada por vírgula para aceitar mais de um realm ao mesmo tempo (ver abaixo). |
 | `KEYCLOAK_TRUSTED_CLIENTS` | Recomendado | Lista de `client_id` (claim `azp`) autorizados a autenticar via JWT, separados por vírgula (ex: `salesforce-mcp-client`). **Se deixado vazio, qualquer client autenticado com sucesso contra o realm é aceito** — o servidor loga um warning no startup avisando disso. Sempre preencha assim que o client do Salesforce for criado. |
 
 **Enquanto `KEYCLOAK_JWKS_URI`/`KEYCLOAK_ISSUER` não existirem no ambiente, o comportamento do servidor é 100% idêntico ao atual** (só `VALID_TOKENS`). Não é necessário nenhum novo deploy de código para ativar o OAuth depois — só adicionar essas 3 variáveis no secret do ambiente (Infisical → K8s Secret `mcp-secrets`, mesmo mecanismo já usado por `VALID_TOKENS`/`RMI_OAUTH_*`).
+
+### Mais de um realm (migração de issuer)
+
+Para trocar de realm sem derrubar os clientes (como na troca da Identidade Carioca v1 para a v2, que causou os 401 de 08 e 09/12/2026, CHATR-497), as duas variáveis aceitam listas pareadas por posição:
+
+```
+KEYCLOAK_ISSUER=https://auth-idrio.apps.rio.gov.br/auth/realms/idrio_cidadao,https://id.rio.gov.br/realms/rio
+KEYCLOAK_JWKS_URI=https://auth-idrio.apps.rio.gov.br/auth/realms/idrio_cidadao/protocol/openid-connect/certs,https://id.rio.gov.br/realms/rio/protocol/openid-connect/certs
+```
+
+- O token é validado só contra o realm do seu próprio `iss`. O de um realm nunca é avaliado com as chaves do outro.
+- `KEYCLOAK_TRUSTED_CLIENTS` vale para todos os realms. Com dois realms aceitos, quem administra qualquer um deles pode criar um client com um `client_id` da allowlist. Por isso a janela com os dois deve ser curta: tirar o realm antigo assim que o cliente virar.
+- No startup, o servidor loga os issuers aceitos.
+- Listas com quantidades diferentes, entrada vazia ou issuer repetido desligam o JWT **de todos os realms**, inclusive o que já funcionava. O startup loga o motivo como ERROR e o check `keycloak_jwks` fica DOWN com "configuração inválida". Confira as duas listas antes de salvar no Infisical.
+- O check `keycloak_jwks` do `/health/detail` sonda o JWKS de cada realm e cita o host que falhou.
 
 ### De onde vêm os valores
 
@@ -99,7 +114,7 @@ Este servidor atua como **Resource Server** (só valida tokens; não emite nem g
    (corpo: mensagens JSON-RPC do protocolo MCP)
                     │
 5. O HybridTokenVerifier deste servidor:
-     - busca a chave pública no JWKS do Keycloak (cacheada por 1h)
+     - escolhe o realm pelo `iss` do token e busca a chave pública no JWKS dele (cacheada por 1h)
      - valida assinatura, `iss` e `exp`
      - confere se o `azp` do token está em KEYCLOAK_TRUSTED_CLIENTS
      - se tudo ok → requisição autorizada
