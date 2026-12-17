@@ -17,6 +17,7 @@ import asyncio
 import sys
 import time
 import types
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -49,7 +50,7 @@ def fake_env_local(monkeypatch):
 
 def _install_fake_check_redis(monkeypatch, fn):
     fake_checks = types.ModuleType("src.health.checks")
-    fake_checks.check_redis = fn
+    fake_checks.make_redis_check = lambda: fn
     monkeypatch.setitem(sys.modules, "src.health.checks", fake_checks)
 
 
@@ -131,6 +132,29 @@ async def test_checagem_de_redis_e_cortada_no_teto_configurado(
 
     assert (ok, reason) == (False, state.REASON_REDIS_UNAVAILABLE)
     assert elapsed < 1.0, "uma sondagem lenta não pode travar o probe de readiness"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend_responde", "esperado"),
+    [
+        (True, (True, None)),
+        (False, (False, state.REASON_REDIS_UNAVAILABLE)),
+    ],
+)
+async def test_readiness_sonda_o_backend_redis_do_contexto(
+    fake_env_prod, app_context, backend_responde, esperado
+):
+    """Sem fake de `check_redis`: a readiness passa pela mesma closure do
+    `/health/detail` e lê o backend do `AppContext` no momento da chamada."""
+    state.set_ready(True)
+    backend = types.SimpleNamespace(
+        health_check=AsyncMock(return_value=backend_responde)
+    )
+    app_context.redis_backend = backend
+
+    assert await state.evaluate_readiness() == esperado
+    backend.health_check.assert_awaited_once()
 
 
 def test_motivos_expostos_sao_um_conjunto_fechado_e_nao_sensivel():

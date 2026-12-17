@@ -30,44 +30,101 @@ def fake_env(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_redis_respondendo_vira_up(monkeypatch):
+async def test_redis_respondendo_vira_up():
     backend = types.SimpleNamespace(health_check=AsyncMock(return_value=True))
-    monkeypatch.setattr(checks, "_get_redis_backend", lambda: backend)
 
-    assert await checks.check_redis() is CheckStatus.UP
+    assert await checks.check_redis(backend) is CheckStatus.UP
 
 
 @pytest.mark.asyncio
-async def test_redis_sem_resposta_levanta_erro_controlado(monkeypatch):
+async def test_redis_sem_resposta_levanta_erro_controlado():
     backend = types.SimpleNamespace(health_check=AsyncMock(return_value=False))
-    monkeypatch.setattr(checks, "_get_redis_backend", lambda: backend)
 
     with pytest.raises(HealthCheckError):
-        await checks.check_redis()
+        await checks.check_redis(backend)
 
 
 @pytest.mark.asyncio
-async def test_backend_redis_e_reaproveitado(monkeypatch, fake_env, app_context):
-    criados = []
+async def test_closure_do_redis_usa_o_backend_do_contexto(app_context):
+    backend = types.SimpleNamespace(health_check=AsyncMock(return_value=True))
+    app_context.redis_backend = backend
+
+    check = checks.make_redis_check()
+
+    assert await check() is CheckStatus.UP
+    backend.health_check.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_closure_do_redis_sem_resposta_levanta_erro_controlado(app_context):
+    app_context.redis_backend = types.SimpleNamespace(
+        health_check=AsyncMock(return_value=False)
+    )
+
+    check = checks.make_redis_check()
+
+    with pytest.raises(HealthCheckError):
+        await check()
+
+
+@pytest.mark.asyncio
+async def test_closure_do_redis_resolve_o_contexto_na_chamada_e_nao_no_registro(
+    app_context,
+):
+    """`create_app()` registra o check no import, antes do lifespan.
+
+    O lifespan então instala o `AppContext` do processo (`set_app_context`); a
+    closure criada antes disso tem de enxergar o contexto novo.
+    """
+    from src.context import AppContext, set_app_context
+
+    check = checks.make_redis_check()  # criada com o contexto da fixture
+
+    do_lifespan = AppContext()
+    backend = types.SimpleNamespace(health_check=AsyncMock(return_value=True))
+    do_lifespan.redis_backend = backend
+    set_app_context(do_lifespan)  # a fixture restaura o holder no fim
+
+    assert await check() is CheckStatus.UP
+    backend.health_check.assert_awaited_once()
+    assert app_context.redis_backend is None
+
+
+@pytest.fixture
+def backend_redis_falso(monkeypatch, fake_env):
+    """Troca o `RedisBackend` real por um que registra as instâncias criadas."""
+    instancias = []
 
     class FakeRedisBackend:
         def __init__(self, redis_url, ttl_seconds=None):
-            criados.append(redis_url)
+            self.redis_url = redis_url
+            instancias.append(self)
+
+        async def health_check(self):
+            return True
 
     fake_state = types.ModuleType("src.tools.multi_step_service.core.state")
     fake_state.RedisBackend = FakeRedisBackend
     monkeypatch.setitem(
         sys.modules, "src.tools.multi_step_service.core.state", fake_state
     )
+    return instancias
 
-    primeiro = checks._get_redis_backend()
-    checks._get_redis_backend()
-    checks._get_redis_backend()
+
+@pytest.mark.asyncio
+async def test_closure_do_redis_reutiliza_a_mesma_instancia_do_contexto(
+    backend_redis_falso, app_context
+):
+    check = checks.make_redis_check()
+
+    for _ in range(3):
+        assert await check() is CheckStatus.UP
 
     # Recriar o cliente a cada probe vazaria conexões do pool.
-    assert len(criados) == 1
+    assert len(backend_redis_falso) == 1
     # O backend mora no `AppContext`, não numa variável de módulo.
-    assert app_context.redis_backend is primeiro
+    assert app_context.redis_backend is backend_redis_falso[0]
+    assert backend_redis_falso[0].redis_url == "redis://localhost:6379/0"
 
 
 @pytest.mark.asyncio
@@ -223,6 +280,29 @@ def test_registro_em_producao_inclui_redis_e_bigquery(monkeypatch, fake_env):
     checks.register_default_checks(mcp, registry)
 
     assert {"redis", "bigquery", "keycloak_jwks", "bigquery_dlq"} <= set(registry.names)
+
+
+def test_registro_nao_cria_cliente_redis(monkeypatch, fake_env, app_context):
+    """`create_app()` registra os checks no import: sem I/O nem cliente ali."""
+    from src.health.registry import HealthRegistry
+
+    class RedisBackendProibido:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("o backend Redis não pode nascer no registro")
+
+    fake_state = types.ModuleType("src.tools.multi_step_service.core.state")
+    fake_state.RedisBackend = RedisBackendProibido
+    monkeypatch.setitem(
+        sys.modules, "src.tools.multi_step_service.core.state", fake_state
+    )
+    fake_env.IS_LOCAL = False
+    registry = HealthRegistry()
+    mcp = types.SimpleNamespace(get_tools=AsyncMock(return_value={"t": 1}))
+
+    checks.register_default_checks(mcp, registry)
+
+    assert "redis" in registry.names
+    assert app_context.redis_backend is None
 
 
 # --------------------------------------------------------------------------

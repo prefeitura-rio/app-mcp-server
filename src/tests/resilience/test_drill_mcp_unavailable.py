@@ -124,7 +124,7 @@ async def test_unreachable_dependency_marks_pod_not_ready_without_killing_it(
     async def check_redis():
         raise HealthCheckError("ping sem resposta")
 
-    fake_checks.check_redis = check_redis
+    fake_checks.make_redis_check = lambda: check_redis
     monkeypatch.setitem(sys.modules, "src.health.checks", fake_checks)
 
     liveness = await routes.health(None)
@@ -159,7 +159,7 @@ async def test_recovery_flips_readiness_back_without_a_new_rollout(
     async def check_redis_up():
         return CheckStatus.UP
 
-    fake_checks.check_redis = check_redis_up
+    fake_checks.make_redis_check = lambda: check_redis_up
     monkeypatch.setitem(sys.modules, "src.health.checks", fake_checks)
 
     readiness = await routes.ready(None)

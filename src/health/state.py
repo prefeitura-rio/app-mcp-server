@@ -100,8 +100,12 @@ async def _redis_reachable() -> bool:
     if env.IS_LOCAL:
         return True
 
-    from src.health.checks import check_redis
+    from src.health.checks import make_redis_check
 
+    # Mesmo check do `/health/detail`: a closure resolve o backend do
+    # `AppContext` a cada chamada, então criá-la aqui não custa nada nem
+    # cria cliente.
+    check_redis = make_redis_check()
     try:
         await asyncio.wait_for(check_redis(), timeout=READINESS_REDIS_TIMEOUT_S)
         return True
