@@ -32,9 +32,11 @@ from typing import Any, Dict, List, Optional
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
+from src.context import get_app_context
 from src.observability import metrics
 from src.observability.tracing import get_tracer, mark_span_error, traced_stage
 from src.tools.rock_in_rio import estado
+from src.tools.rock_in_rio.estado import RockInRioState
 from src.tools.rock_in_rio.scraper import (
     DIAS_DO_EVENTO,
     LineupInvalido,
@@ -76,13 +78,13 @@ class LineupCarregado:
         return max(0.0, time.time() - self.gerado_em_epoch)
 
 
-# Configuração já resolvida, guardada por processo. `getenv_or_action` cai no
-# `.env` da raiz quando a variável não está no ambiente, e esse caminho refaz um
-# `Path(".env").exists()` a cada chamada — que aqui aconteceria várias vezes por
-# requisição, porque `_dentro_do_teto` consulta o teto toda vez que roda. Os
-# valores não mudam em runtime; `resetar_cache` limpa junto, para os testes
-# poderem trocá-los.
-_config_cache: Dict[str, float] = {}
+def _estado() -> RockInRioState:
+    """Estado do line-up do contexto corrente.
+
+    Resolvido a cada chamada, nunca guardado em variável de módulo: o contexto
+    do lifespan é trocado depois do import (CHATR-498, decisão D1).
+    """
+    return get_app_context().get_rock_in_rio()
 
 
 def _config_float(nome: str, padrao: float) -> float:
@@ -91,10 +93,14 @@ def _config_float(nome: str, padrao: float) -> float:
     Lida aqui e não em `src/config/env.py` pelo mesmo motivo documentado em
     `src/health/external_tables.py`: mantém o módulo importável isoladamente
     nos testes, sem exigir o ambiente inteiro do servidor.
+
+    O valor já resolvido fica em `RockInRioState.config_cache` (ver lá o
+    porquê); `resetar_cache` o limpa, para os testes poderem trocá-lo.
     """
-    if nome not in _config_cache:
-        _config_cache[nome] = _ler_config_float(nome, padrao)
-    return _config_cache[nome]
+    cache = _estado().config_cache
+    if nome not in cache:
+        cache[nome] = _ler_config_float(nome, padrao)
+    return cache[nome]
 
 
 def _ler_config_float(nome: str, padrao: float) -> float:
@@ -145,32 +151,21 @@ def intervalo_refresh_s() -> float:
     return intervalo
 
 
-# Cache de processo. Fica na frente do Redis: é o que mantém a tool de pé quando
-# o Redis está indisponível.
-_memoria: Optional[Dict[str, Any]] = None
-
-# Trava para não disparar sete downloads por chamada concorrente quando o cache
-# está frio. Recriada quando o event loop muda: `asyncio.Lock` se prende ao loop
-# em que é usada pela primeira vez, e um objeto de módulo sobreviveria entre os
-# loops distintos que a suíte de testes cria.
-_lock: Optional[asyncio.Lock] = None
-_lock_loop: Optional[asyncio.AbstractEventLoop] = None
-
-
-def _obter_lock() -> asyncio.Lock:
-    global _lock, _lock_loop
-    loop = asyncio.get_running_loop()
-    if _lock is None or _lock_loop is not loop:
-        _lock = asyncio.Lock()
-        _lock_loop = loop
-    return _lock
+# O cache de processo (`RockInRioState.memoria`, na frente do Redis: é o que
+# mantém a tool de pé quando o Redis está indisponível) e a trava da carga fria
+# (`RockInRioState.lock_do_loop`, uma por event loop, para não disparar sete
+# downloads por chamada concorrente) moram no `AppContext`, não neste módulo.
 
 
 def resetar_cache() -> None:
-    """Descarta o cache de processo. Existe para isolamento entre testes."""
-    global _memoria
-    _memoria = None
-    _config_cache.clear()
+    """Descarta o cache de processo do contexto corrente.
+
+    Existe para quem precisa forçar a carga fria sem trocar de contexto (o
+    script e2e); os testes pytest já começam num `AppContext` novo.
+    """
+    state = _estado()
+    state.memoria = None
+    state.config_cache.clear()
     estado.resetar()
 
 
@@ -309,8 +304,7 @@ async def _buscar_e_guardar() -> Dict[str, Any]:
     nenhuma. Cada ciclo vira uma trace própria no SigNoz, e a falha cai na aba
     Exceptions — que é exatamente o sinal que faltou em 01/09/2026.
     """
-    global _memoria
-
+    state = _estado()
     anterior = estado.ultimo_resultado()
     tracer = get_tracer()
     iniciado = time.monotonic()
@@ -370,7 +364,7 @@ async def _buscar_e_guardar() -> Dict[str, Any]:
             logger.warning(f"Falha ao registrar a volta do line-up: {erro_alerta}")
 
     registro = _registro(shows)
-    _memoria = registro
+    state.memoria = registro
     await _gravar_redis(registro)
     return registro
 
@@ -392,25 +386,25 @@ async def obter_lineup(*, forcar: bool = False) -> LineupCarregado:
     Raises:
         LineupIndisponivel: Sem dado dentro do teto e com a fonte fora do ar.
     """
-    global _memoria
+    state = _estado()
 
     with traced_stage("rock_in_rio.cache.read") as span:
         span.set_attribute("rock_in_rio.forced", forcar)
 
-        if not forcar and _dentro_do_teto(_memoria):
-            return _marcar_leitura(span, _carregado(_memoria, "memoria"))
+        if not forcar and _dentro_do_teto(state.memoria):
+            return _marcar_leitura(span, _carregado(state.memoria, "memoria"))
 
-        async with _obter_lock():
+        async with state.lock_do_loop():
             # Outra corrotina pode ter preenchido o cache enquanto esta
             # esperava a trava; sem esta recheca, a espera na fila viraria um
             # download a mais.
-            if not forcar and _dentro_do_teto(_memoria):
-                return _marcar_leitura(span, _carregado(_memoria, "memoria"))
+            if not forcar and _dentro_do_teto(state.memoria):
+                return _marcar_leitura(span, _carregado(state.memoria, "memoria"))
 
             if not forcar:
                 compartilhado = await _ler_redis()
                 if _dentro_do_teto(compartilhado):
-                    _memoria = compartilhado
+                    state.memoria = compartilhado
                     return _marcar_leitura(span, _carregado(compartilhado, "redis"))
 
             with get_tracer().start_as_current_span(
@@ -442,8 +436,8 @@ async def obter_lineup(*, forcar: bool = False) -> LineupCarregado:
                     # `socket_timeout`) justamente na requisição em que a
                     # fonte já falhou. A idade real de quem for servido vai no
                     # `atualizado_em` da resposta de qualquer forma.
-                    if _dentro_do_teto(_memoria):
-                        return _servir_stale(_memoria)
+                    if _dentro_do_teto(state.memoria):
+                        return _servir_stale(state.memoria)
 
                     compartilhado = await _ler_redis()
                     if _dentro_do_teto(compartilhado):

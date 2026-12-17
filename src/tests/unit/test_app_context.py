@@ -200,3 +200,20 @@ async def test_aclose_deixa_o_caminho_de_escrita_em_paz():
     assert ctx.redis_sync is redis_sync
     assert ctx.inflight_locks == {"k": lock}
     assert ctx.inflight_refs == {"k": 1}
+
+
+@pytest.mark.asyncio
+async def test_aclose_nao_toca_o_estado_do_rock_in_rio():
+    """O estado do line-up é só dado em memória: não há o que fechar nele.
+
+    Um `aclose()` que o zerasse faria o último ciclo (e o cache quente) sumir
+    de baixo de uma chamada em voo, sem nenhum recurso liberado em troca.
+    """
+    ctx = AppContext()
+    state = ctx.get_rock_in_rio()
+    state.memoria = {"gerado_em_epoch": 1.0, "shows": []}
+
+    await ctx.aclose()
+
+    assert ctx.rock_in_rio is state
+    assert state.memoria == {"gerado_em_epoch": 1.0, "shows": []}
