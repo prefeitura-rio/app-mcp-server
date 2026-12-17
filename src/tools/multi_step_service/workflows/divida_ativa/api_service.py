@@ -1,3 +1,4 @@
+from types import MappingProxyType
 from typing import Dict, Any
 
 from loguru import logger
@@ -34,11 +35,13 @@ class DividaAtivaAPIService:
         "consultar_cda": "cda",
         "consultar_execucao_fiscal": "execucao_fiscal",
     }
-    ERROR_SOURCE = {
-        "source": "mcp",
-        "tool": "multi_step_service",
-        "workflow": "divida_ativa",
-    }
+    ERROR_SOURCE = MappingProxyType(
+        {
+            "source": "mcp",
+            "tool": "multi_step_service",
+            "workflow": "divida_ativa",
+        }
+    )
 
     def __init__(self, user_id: str = "unknown"):
         self.user_id = user_id

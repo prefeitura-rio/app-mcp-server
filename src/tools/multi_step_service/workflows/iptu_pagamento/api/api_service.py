@@ -12,6 +12,7 @@ import httpx
 import base64
 import textwrap
 import datetime as dt
+from types import MappingProxyType
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -53,12 +54,15 @@ from src.utils.short_url import format_expires_at, get_short_url
 
 
 # Origem das chamadas para o interceptor de erros. Mesma para todas as
-# integrações deste workflow.
-ERROR_SOURCE = {
-    "source": "mcp",
-    "tool": "multi_step_service",
-    "workflow": "iptu_pagamento",
-}
+# integrações deste workflow. Congelada (CHATR-500): o `error_interceptor`
+# serializa `Mapping`, então o `MappingProxyType` chega íntegro ao report.
+ERROR_SOURCE = MappingProxyType(
+    {
+        "source": "mcp",
+        "tool": "multi_step_service",
+        "workflow": "iptu_pagamento",
+    }
+)
 
 # Campos dos parâmetros enviados às APIs do IPTU e da Dívida Ativa que
 # identificam o contribuinte ou o imóvel (inscrição imobiliária, número da guia,
