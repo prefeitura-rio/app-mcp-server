@@ -412,7 +412,7 @@ async def test_chaves_diferentes_nao_disputam_o_mesmo_prazo(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_desistir_na_fila_nao_vaza_lock(monkeypatch):
+async def test_desistir_na_fila_nao_vaza_lock(monkeypatch, app_context):
     """Caminho novo: quem estoura *antes* de adquirir também precisa limpar.
 
     Os testes de limpeza que existiam cobrem quem chegou a segurar o lock. Sem
@@ -435,12 +435,14 @@ async def test_desistir_na_fila_nao_vaza_lock(monkeypatch):
         ]
     )
 
-    assert module._inflight_locks == {}
-    assert module._inflight_refs == {}
+    assert app_context.inflight_locks == {}
+    assert app_context.inflight_refs == {}
 
 
 @pytest.mark.asyncio
-async def test_desistir_no_instante_da_entrega_nao_trava_a_chave(monkeypatch):
+async def test_desistir_no_instante_da_entrega_nao_trava_a_chave(
+    monkeypatch, app_context
+):
     """A borda: o dono libera o lock no mesmo instante em que o prazo estoura.
 
     É a única janela em que "desistir" e "adquirir" podem acontecer na mesma
@@ -461,8 +463,8 @@ async def test_desistir_no_instante_da_entrega_nao_trava_a_chave(monkeypatch):
     for i, desvio in enumerate((-0.002, -0.0005, 0.0, 0.0005, 0.002)):
         chave = f"bq_cache:corrida:{i}"
         lock = asyncio.Lock()
-        module._inflight_locks[chave] = lock
-        module._inflight_refs[chave] = 1  # o dono, simulado à mão
+        app_context.inflight_locks[chave] = lock
+        app_context.inflight_refs[chave] = 1  # o dono, simulado à mão
         await lock.acquire()
 
         deadline = loop.time() + prazo
@@ -484,15 +486,16 @@ async def test_desistir_no_instante_da_entrega_nao_trava_a_chave(monkeypatch):
         await asyncio.sleep(max(0.0, deadline + desvio - loop.time()) + 0.005)
 
         # O dono sai de cena; o que sobra é só o estado do lock.
-        module._inflight_refs[chave] = module._inflight_refs.get(chave, 1) - 1
-        if module._inflight_refs[chave] <= 0:
-            module._inflight_refs.pop(chave, None)
-            module._inflight_locks.pop(chave, None)
+        refs = app_context.inflight_refs
+        refs[chave] = refs.get(chave, 1) - 1
+        if refs[chave] <= 0:
+            refs.pop(chave, None)
+            app_context.inflight_locks.pop(chave, None)
 
         assert not lock.locked(), f"lock ficou preso com desvio={desvio}"
 
-    assert module._inflight_locks == {}
-    assert module._inflight_refs == {}
+    assert app_context.inflight_locks == {}
+    assert app_context.inflight_refs == {}
 
 
 @pytest.mark.asyncio

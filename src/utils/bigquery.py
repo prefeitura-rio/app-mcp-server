@@ -31,6 +31,7 @@ import json
 import src.config.env as env
 from datetime import datetime, date, time
 import pytz
+from src.context import get_app_context
 from src.observability.tracing import get_tracer, run_in_executor_with_context
 from src.utils.log import logger
 from src.utils.error_interceptor import interceptor
@@ -454,10 +455,6 @@ def _install_shutdown_signal_handlers() -> None:
     _signal_handlers_installed = True
 
 
-_sync_redis_client = None
-_sync_redis_lock = threading.Lock()
-
-
 def _get_sync_redis_client():
     """Return a process-wide synchronous Redis client, or None if unavailable.
 
@@ -471,19 +468,19 @@ def _get_sync_redis_client():
     ser tentado. O resultado é o pior possível: thread perdida *e* registro
     perdido.
     """
-    global _sync_redis_client
-    if _sync_redis_client is not None:
-        return _sync_redis_client
-    with _sync_redis_lock:
-        if _sync_redis_client is not None:
-            return _sync_redis_client
+    ctx = get_app_context()
+    if ctx.redis_sync is not None:
+        return ctx.redis_sync
+    with ctx.lock:
+        if ctx.redis_sync is not None:
+            return ctx.redis_sync
         try:
             import redis as _redis_lib
 
             redis_url = getattr(env, "REDIS_URL", None)
             if redis_url:
                 timeout = getattr(env, "REDIS_DLQ_TIMEOUT_SECONDS", 5.0)
-                _sync_redis_client = _redis_lib.Redis.from_url(
+                ctx.redis_sync = _redis_lib.Redis.from_url(
                     redis_url,
                     decode_responses=True,
                     socket_connect_timeout=timeout,
@@ -491,7 +488,7 @@ def _get_sync_redis_client():
                 )
         except Exception as e:
             logger.warning(f"Could not initialize sync Redis client: {e}")
-    return _sync_redis_client
+    return ctx.redis_sync
 
 
 # Nomes de tabela vêm de constantes internas, nunca de entrada de usuário — mas
@@ -1361,9 +1358,6 @@ async def save_cor_alert_to_queue_background(
         )
 
 
-_async_redis_client = None
-
-
 async def get_async_redis_client():
     """Get or create process-wide async Redis client instance.
 
@@ -1375,8 +1369,8 @@ async def get_async_redis_client():
     o caminho mais lento possível. Mesmo padrão já usado pelo backend de sessão
     em ``src/tools/multi_step_service/core/state.py``.
     """
-    global _async_redis_client
-    if _async_redis_client is None:
+    ctx = get_app_context()
+    if ctx.redis_async is None:
         try:
             import redis.asyncio as redis
 
@@ -1384,7 +1378,7 @@ async def get_async_redis_client():
 
             if redis_url:
                 timeout = getattr(env, "REDIS_CACHE_TIMEOUT_SECONDS", 2.0)
-                _async_redis_client = redis.Redis.from_url(
+                ctx.redis_async = redis.Redis.from_url(
                     redis_url,
                     decode_responses=True,
                     socket_connect_timeout=timeout,
@@ -1392,8 +1386,8 @@ async def get_async_redis_client():
                 )
         except Exception as e:
             logger.warning(f"Could not initialize async Redis client: {e}")
-            _async_redis_client = None
-    return _async_redis_client
+            ctx.redis_async = None
+    return ctx.redis_async
 
 
 CACHE_KEY_PREFIX = "bq_cache"
@@ -1591,8 +1585,7 @@ def _rotulo_da_chave_para_log(
 # que resolve o problema sem o round trip e os locks órfãos de um lock no Redis.
 # ---------------------------------------------------------------------------
 
-_inflight_locks: dict = {}
-_inflight_refs: dict = {}
+# Os dois dicionários moram no `AppContext` (`inflight_locks`, `inflight_refs`).
 
 
 @contextlib.asynccontextmanager
@@ -1615,11 +1608,16 @@ async def _single_flight(
     do cidadão (DEV-1053; ver `_rotulo_da_chave_para_log`).
     """
     loop = asyncio.get_running_loop()
-    lock = _inflight_locks.get(key)
+    # Capturado uma vez: se o holder for trocado com a chamada em voo (lifespan
+    # entrando, teste substituindo o contexto), o `finally` abaixo continua
+    # liberando a chave no mesmo par de dicionários em que ela foi registrada.
+    ctx = get_app_context()
+    locks, refs = ctx.inflight_locks, ctx.inflight_refs
+    lock = locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
-        _inflight_locks[key] = lock
-    _inflight_refs[key] = _inflight_refs.get(key, 0) + 1
+        locks[key] = lock
+    refs[key] = refs.get(key, 0) + 1
     adquirido = False
     try:
         if deadline is None:
@@ -1653,10 +1651,10 @@ async def _single_flight(
     finally:
         if adquirido:
             lock.release()
-        _inflight_refs[key] = _inflight_refs.get(key, 1) - 1
-        if _inflight_refs[key] <= 0:
-            _inflight_refs.pop(key, None)
-            _inflight_locks.pop(key, None)
+        refs[key] = refs.get(key, 1) - 1
+        if refs[key] <= 0:
+            refs.pop(key, None)
+            locks.pop(key, None)
 
 
 def _ttl_com_jitter(ttl: int) -> int:
@@ -1763,32 +1761,30 @@ class BigQueryQueryError(Exception):
 # desejável, não um efeito colateral — quando ele satura, a espera pela vaga
 # corre dentro do mesmo deadline da chamada, então o excesso vira TimeoutError
 # rápido em vez de fila invisível.
+#
+# O pool mora no `AppContext` (`read_executor`): o lifespan o encerra no
+# shutdown e o `atexit` no fim do módulo é a rede de segurança para quem nunca
+# entrou no lifespan.
 # ---------------------------------------------------------------------------
-
-_read_executor: ThreadPoolExecutor = None
-_read_executor_lock = threading.Lock()
 
 
 def _get_read_executor() -> ThreadPoolExecutor:
     """Devolve (criando na primeira vez) o pool de threads das leituras."""
-    global _read_executor
-    if _read_executor is not None:
-        return _read_executor
-    with _read_executor_lock:
-        if _read_executor is None:
+    ctx = get_app_context()
+    if ctx.read_executor is not None:
+        return ctx.read_executor
+    with ctx.lock:
+        if ctx.read_executor is None:
             max_workers = int(getattr(env, "BIGQUERY_READ_MAX_WORKERS", 8))
-            _read_executor = ThreadPoolExecutor(
+            ctx.read_executor = ThreadPoolExecutor(
                 max_workers=max_workers, thread_name_prefix="bq-read"
             )
-    return _read_executor
+    return ctx.read_executor
 
 
 def _shutdown_read_executor() -> None:
     """Encerra o pool no fim do processo, sem esperar query pendurada."""
-    global _read_executor
-    executor, _read_executor = _read_executor, None
-    if executor is not None:
-        executor.shutdown(wait=False, cancel_futures=True)
+    get_app_context().shutdown_read_executor()
 
 
 def _cancelar_job(query_job) -> None:

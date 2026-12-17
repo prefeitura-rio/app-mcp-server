@@ -125,8 +125,12 @@ def _redis_fake(registro, tamanho_apos_push=1):
     )
 
 
-def _capturar_from_url(monkeypatch, module):
-    """Troca `redis.Redis.from_url` por um espião dos kwargs recebidos."""
+def _capturar_from_url(monkeypatch):
+    """Troca `redis.Redis.from_url` por um espião dos kwargs recebidos.
+
+    Não há cliente a descartar: cada teste começa com um `AppContext` novo
+    (fixture `app_context`), então o primeiro `_get_sync_redis_client()` constrói.
+    """
     import redis as redis_sync
 
     chamadas = []
@@ -136,7 +140,6 @@ def _capturar_from_url(monkeypatch, module):
         return _redis_fake([])
 
     monkeypatch.setattr(redis_sync.Redis, "from_url", staticmethod(_from_url))
-    module._sync_redis_client = None
     return chamadas
 
 
@@ -156,7 +159,7 @@ def test_cliente_sincrono_e_criado_com_timeout_de_socket(monkeypatch, campo):
         REDIS_URL="redis://localhost:6379/0",
         REDIS_DLQ_TIMEOUT_SECONDS=7.5,
     )
-    chamadas = _capturar_from_url(monkeypatch, module)
+    chamadas = _capturar_from_url(monkeypatch)
 
     module._get_sync_redis_client()
 
@@ -169,7 +172,7 @@ def test_timeout_da_dlq_tem_default_quando_o_env_nao_traz(monkeypatch):
     module = _load_bigquery_module(
         monkeypatch, "bq_dlq_default", REDIS_URL="redis://localhost:6379/0"
     )
-    chamadas = _capturar_from_url(monkeypatch, module)
+    chamadas = _capturar_from_url(monkeypatch)
 
     module._get_sync_redis_client()
 
@@ -190,18 +193,20 @@ def test_dlq_espera_mais_que_o_cache(monkeypatch):
     assert env_real.REDIS_DLQ_TIMEOUT_SECONDS > env_real.REDIS_CACHE_TIMEOUT_SECONDS
 
 
-def test_cliente_sincrono_e_reaproveitado(monkeypatch):
+def test_cliente_sincrono_e_reaproveitado(monkeypatch, app_context):
     """Singleton: uma construção por processo, como o client do BigQuery."""
     module = _load_bigquery_module(
         monkeypatch, "bq_dlq_singleton", REDIS_URL="redis://localhost:6379/0"
     )
-    chamadas = _capturar_from_url(monkeypatch, module)
+    chamadas = _capturar_from_url(monkeypatch)
 
     primeiro = module._get_sync_redis_client()
     segundo = module._get_sync_redis_client()
 
     assert primeiro is segundo
     assert len(chamadas) == 1
+    # O cliente mora no `AppContext`, não numa variável de módulo.
+    assert app_context.redis_sync is primeiro
 
 
 def test_sem_redis_url_o_cliente_sincrono_fica_none(monkeypatch):

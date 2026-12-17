@@ -25,6 +25,7 @@ se comporta de forma diferente conforme as variáveis de ambiente:
 import asyncio
 import importlib
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import pytest
@@ -306,6 +307,104 @@ async def test_lifespan_nao_bate_no_site_com_a_tool_excluida(
         await asyncio.sleep(0)
 
     assert chamadas == []
+
+
+@pytest.mark.asyncio
+async def test_lifespan_preenche_o_holder_antes_da_primeira_sondagem(
+    monkeypatch, importar_app_com_ambiente
+):
+    """CHATR-147: o contexto tem de existir quando a sondagem inicial roda.
+
+    `run_all(force=True)` chama `check_redis`, que pede o backend Redis ao
+    contexto. Preencher o holder depois disso criaria o backend no contexto
+    "de processo" e o deixaria de fora do shutdown.
+    """
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    contexto = sys.modules["src.context"]
+    vistos = {}
+
+    async def _sondagem(**_):
+        vistos["na_sondagem"] = contexto.get_app_context()
+        return []
+
+    monkeypatch.setattr(app_module, "health_registry", MagicMock(run_all=_sondagem))
+
+    async with lifespan(None) as estado:
+        assert isinstance(estado["app"], contexto.AppContext)
+        assert contexto.get_app_context() is estado["app"]
+        assert vistos["na_sondagem"] is estado["app"]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_fecha_os_recursos_de_leitura_no_shutdown(
+    monkeypatch, importar_app_com_ambiente
+):
+    """O pool de leituras e os clientes Redis morrem com o lifespan.
+
+    Antes, `_shutdown_read_executor()` só era chamado por `atexit` e os
+    clientes Redis nunca eram fechados explicitamente.
+    """
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    fechamentos = []
+
+    class _RedisAsync:
+        async def aclose(self):
+            fechamentos.append("redis_async")
+
+    class _Backend:
+        async def close(self):
+            fechamentos.append("redis_backend")
+
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    async with lifespan(None) as estado:
+        ctx = estado["app"]
+        ctx.read_executor = executor
+        ctx.redis_async = _RedisAsync()
+        ctx.redis_backend = _Backend()
+        assert fechamentos == []  # nada é fechado enquanto o servidor está de pé
+
+    assert fechamentos == ["redis_async", "redis_backend"]
+    assert ctx.read_executor is None
+    assert ctx.redis_async is None
+    assert ctx.redis_backend is None
+    with pytest.raises(RuntimeError):
+        executor.submit(lambda: None)  # o pool foi encerrado
+
+
+@pytest.mark.asyncio
+async def test_lifespan_fecha_o_contexto_mesmo_com_excecao_no_corpo(
+    monkeypatch, importar_app_com_ambiente
+):
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    with pytest.raises(RuntimeError, match="queda"):
+        async with lifespan(None) as estado:
+            estado["app"].read_executor = executor
+            raise RuntimeError("queda")
+
+    assert estado["app"].read_executor is None
+    with pytest.raises(RuntimeError):
+        executor.submit(lambda: None)
+
+
+@pytest.mark.asyncio
+async def test_lifespan_nao_fecha_o_redis_sincrono_da_dlq(
+    monkeypatch, importar_app_com_ambiente
+):
+    """O caminho de escrita do BigQuery sobrevive ao lifespan (e a SIGTERM)."""
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    lifespan, _chamadas = _lifespan_isolado(app_module, monkeypatch)
+    redis_sync = MagicMock()
+
+    async with lifespan(None) as estado:
+        estado["app"].redis_sync = redis_sync
+
+    redis_sync.close.assert_not_called()
 
 
 def test_google_search_publica_contexto_opcional(app_module):

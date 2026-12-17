@@ -46,3 +46,31 @@ for key, value in TEST_ENV_DEFAULTS.items():
 def test_env_defaults(monkeypatch):
     for key, value in TEST_ENV_DEFAULTS.items():
         monkeypatch.setenv(key, value)
+
+
+@pytest.fixture(autouse=True)
+def app_context():
+    """`AppContext` novo e isolado para cada teste (CHATR-147).
+
+    Os recursos compartilhados do processo — clientes Redis, pool de leituras
+    do BigQuery, gerenciador de token, estado do single-flight — moram no
+    holder de `src/context.py`. Sem esta fixture o holder viraria um estado
+    global entre testes, justamente o que o `AppContext` existe para tirar de
+    cena: o primeiro teste que criasse um cliente o deixaria para os demais.
+
+    É autouse porque os testes carregam `src/utils/bigquery.py` várias vezes,
+    sob aliases diferentes, e contam com cada carga começando do zero. Pedir a
+    fixture pelo nome devolve o contexto em uso, para o teste ler ou
+    substituir os recursos (`app_context.redis_async = fake`) em vez de
+    atribuir a um atributo privado de módulo.
+    """
+    from src.context import AppContext, set_app_context
+
+    ctx = AppContext()
+    anterior = set_app_context(ctx)
+    try:
+        yield ctx
+    finally:
+        # Quem criou o pool de leituras num teste não o deixa para o seguinte.
+        ctx.shutdown_read_executor()
+        set_app_context(anterior)

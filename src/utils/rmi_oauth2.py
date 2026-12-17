@@ -12,6 +12,7 @@ from src.config.env import (
     RMI_OAUTH_CLIENT_SECRET,
     RMI_OAUTH_SCOPES,
 )
+from src.context import get_app_context
 from src.utils.http_client import InterceptedHTTPClient
 from src.utils.error_interceptor import interceptor
 
@@ -94,18 +95,17 @@ class OAuth2TokenManager:
             raise Exception(f"OAuth2 token request failed: {e}")
 
 
-# Global instance
-_token_manager: Optional[OAuth2TokenManager] = None
-
-
 async def get_rmi_access_token() -> str:
-    """Get an access token for RMI API using OAuth2 Client Credentials flow"""
-    global _token_manager
+    """Get an access token for RMI API using OAuth2 Client Credentials flow.
 
-    if _token_manager is None:
-        _token_manager = OAuth2TokenManager()
+    O `OAuth2TokenManager` (token + expiração + lock) é um por processo e mora
+    no `AppContext` (ver `src/context.py`).
+    """
+    ctx = get_app_context()
+    if ctx.token_manager is None:
+        ctx.token_manager = OAuth2TokenManager()
 
-    return await _token_manager.get_access_token()
+    return await ctx.token_manager.get_access_token()
 
 
 async def get_authorization_header() -> str:
