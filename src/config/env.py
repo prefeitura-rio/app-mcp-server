@@ -315,6 +315,10 @@ BIGQUERY_WRITE_MAX_WORKERS = int(
 # específico: o flush de encerramento roda dentro do handler de sinal, e uma
 # chamada pendurada ali segura o processo até o Kubernetes perder a paciência e
 # mandar SIGKILL. Aí não sobra nem o que a DLQ salvaria.
+#
+# Limita também o retry da própria lib, que por padrão repete a requisição por
+# até 10 minutos: com o BigQuery fora, uma tentativa leva no máximo este prazo
+# mais uma última requisição (ver `_insert_rows_json_raw`).
 BIGQUERY_WRITE_TIMEOUT_SECONDS = float(
     getenv_or_action("BIGQUERY_WRITE_TIMEOUT_SECONDS", default="10.0", action="ignore")
 )

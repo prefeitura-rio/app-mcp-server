@@ -903,7 +903,12 @@ def test_insert_leva_teto_de_tempo(monkeypatch):
 
     module._insert_rows_json_raw("proj.ds.tbl", [{"a": 1}])
 
-    assert recebidos == [{"timeout": 7.5}]
+    assert len(recebidos) == 1
+    (kwargs,) = recebidos
+    assert set(kwargs) == {"row_ids", "retry", "timeout"}
+    assert kwargs["timeout"] == 7.5
+    assert kwargs["retry"].timeout == 7.5, "o retry da lib ficou sem o nosso teto"
+    assert len(kwargs["row_ids"]) == 1
 
 
 def test_flush_de_encerramento_usa_teto_mais_curto(monkeypatch):
@@ -930,7 +935,206 @@ def test_flush_de_encerramento_usa_teto_mais_curto(monkeypatch):
     module.enqueue_bigquery_row("proj.ds.tbl", {"i": 1})
     module._stop_batch_flush_thread()
 
-    assert recebidos == [{"timeout": 2.0}]
+    assert len(recebidos) == 1
+    (kwargs,) = recebidos
+    assert set(kwargs) == {"row_ids", "retry", "timeout"}
+    assert kwargs["timeout"] == 2.0
+    assert kwargs["retry"] is None, "o encerramento não pode herdar o retry da lib"
+
+
+# ---------------------------------------------------------------------------
+# Teto real do insert, com o `bigquery.Client` de verdade (CHATR-499)
+#
+# Os testes acima trocam o cliente inteiro, e foi isso que escondeu o defeito:
+# o `timeout` do `insert_rows_json` vale por requisição, e o retry padrão da lib
+# repete a requisição por até 10 minutos. Aqui só o transporte HTTP é falso.
+# ---------------------------------------------------------------------------
+
+
+class _Relogio:
+    """Substitui o módulo `time`: dormir e esperar a rede só avançam o ponteiro."""
+
+    def __init__(self):
+        self.agora = 1000.0
+
+    def monotonic(self):
+        return self.agora
+
+    def time(self):
+        return self.agora
+
+    def sleep(self, segundos):
+        self.agora += segundos
+
+
+def _cliente_real(monkeypatch, module, responder):
+    """`bigquery.Client` real sobre uma sessão falsa. Devolve (relógio, requisições).
+
+    `responder(n, timeout, relogio)` decide o desfecho da n-ésima requisição:
+    levanta a falha de rede ou devolve uma `requests.Response`.
+    """
+    import requests
+    from google.api_core.retry import retry_base, retry_unary
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import bigquery
+
+    relogio = _Relogio()
+    requisicoes = []
+
+    class _Sessao(requests.Session):
+        is_mtls = False
+
+        def request(self, method, url, data=None, timeout=None, **_kwargs):
+            requisicoes.append(json.loads(data)["rows"])
+            return responder(len(requisicoes), timeout, relogio)
+
+    cliente = bigquery.Client(
+        project="proj", credentials=AnonymousCredentials(), _http=_Sessao()
+    )
+    monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
+    # Os dois módulos: um calcula o prazo, o outro confere se ele venceu. Trocar
+    # só um compara relógio falso com real, e todo retry se esgota na hora.
+    monkeypatch.setattr(retry_unary, "time", relogio)
+    monkeypatch.setattr(retry_base, "time", relogio)
+    monkeypatch.setattr(module, "_time", relogio)
+    return relogio, requisicoes
+
+
+def _rede_fora(_n, timeout, relogio):
+    """A requisição consome o prazo inteiro e cai, como numa partição de rede."""
+    import requests
+
+    relogio.sleep(timeout)
+    raise requests.exceptions.ReadTimeout("sem resposta")
+
+
+def _rede_recusada(_n, _timeout, _relogio):
+    """Falha imediata: sem custo por requisição, é onde a lib mais insistiria."""
+    import requests
+
+    raise requests.exceptions.ConnectionError("conexão recusada")
+
+
+def _resposta_ok():
+    import requests
+
+    resposta = requests.Response()
+    resposta.status_code = 200
+    resposta.headers["Content-Type"] = "application/json"
+    resposta._content = b"{}"
+    return resposta
+
+
+def _espionar_dlq(monkeypatch, module):
+    desviados = []
+    monkeypatch.setattr(
+        module,
+        "_persist_to_dlq",
+        lambda tabela, linhas, erro: desviados.append((tabela, linhas)),
+    )
+    return desviados
+
+
+def test_bigquery_fora_chega_a_dlq_dentro_do_teto(monkeypatch):
+    """Com o retry padrão da lib, cada tentativa segurava a thread por 10 min.
+
+    O alerta do COR de severidade alta usa este caminho: só chegava à DLQ, de
+    onde é reprocessado, depois de até 30 minutos.
+    """
+    module = _carregar_bigquery(
+        monkeypatch, "bq_teto_real", BIGQUERY_WRITE_TIMEOUT_SECONDS=10.0
+    )
+    desviados = _espionar_dlq(monkeypatch, module)
+    relogio, _ = _cliente_real(monkeypatch, module, _rede_fora)
+    inicio = relogio.agora
+
+    with pytest.raises(Exception):
+        module.insert_rows_json_with_retry_and_dlq("proj.ds.tbl", [{"a": 1}])
+
+    # 3 tentativas x (até 10s de retry + a última requisição de 10s) + backoff.
+    assert relogio.agora - inicio <= 3 * 20 + 1.5
+    assert desviados == [("proj.ds.tbl", [{"a": 1}])]
+
+
+@pytest.mark.parametrize("rede, duracao", [(_rede_fora, 10.0), (_rede_recusada, 0.0)])
+def test_encerramento_com_bigquery_fora_faz_uma_requisicao_por_tabela(
+    monkeypatch, rede, duracao
+):
+    """O defeito que prendia o SIGTERM até o SIGKILL, com a DLQ ainda vazia."""
+    module = _carregar_bigquery(
+        monkeypatch,
+        "bq_teto_encerramento",
+        BIGQUERY_BATCH_SIZE=1000,
+        BIGQUERY_SHUTDOWN_TIMEOUT_SECONDS=5.0,
+    )
+    desviados = _espionar_dlq(monkeypatch, module)
+    relogio, requisicoes = _cliente_real(monkeypatch, module, rede)
+    module.enqueue_bigquery_row("proj.ds.a", {"i": 1})
+    module.enqueue_bigquery_row("proj.ds.b", {"i": 2})
+    inicio = relogio.agora
+
+    module._stop_batch_flush_thread()
+
+    assert len(requisicoes) == 2
+    assert relogio.agora - inicio == duracao
+    assert sorted(desviados) == [
+        ("proj.ds.a", [{"i": 1}]),
+        ("proj.ds.b", [{"i": 2}]),
+    ]
+
+
+def test_falha_curta_da_rede_ainda_e_absorvida(monkeypatch):
+    """O teto não pode virar desistência: um soluço não deve custar a DLQ."""
+    module = _carregar_bigquery(
+        monkeypatch, "bq_teto_soluco", BIGQUERY_WRITE_TIMEOUT_SECONDS=10.0
+    )
+    desviados = _espionar_dlq(monkeypatch, module)
+
+    def _cai_uma_vez(n, _timeout, _relogio):
+        if n == 1:
+            raise ConnectionError("conexão derrubada")
+        return _resposta_ok()
+
+    _, requisicoes = _cliente_real(monkeypatch, module, _cai_uma_vez)
+
+    module.insert_rows_json_with_retry_and_dlq("proj.ds.tbl", [{"a": 1}])
+
+    assert len(requisicoes) == 2
+    assert desviados == []
+    assert module.get_bigquery_write_metrics()["insert_calls"] == 1
+
+
+def test_insert_id_e_o_mesmo_em_todas_as_tentativas(monkeypatch):
+    """Sem isso, tentativa gravada mas não confirmada é duplicada pela seguinte."""
+    module = _carregar_bigquery(
+        monkeypatch, "bq_insert_id", BIGQUERY_WRITE_TIMEOUT_SECONDS=10.0
+    )
+    _espionar_dlq(monkeypatch, module)
+    _, requisicoes = _cliente_real(monkeypatch, module, _rede_fora)
+
+    with pytest.raises(Exception):
+        module.insert_rows_json_with_retry_and_dlq("proj.ds.tbl", [{"a": 1}, {"a": 2}])
+
+    assert module.get_bigquery_write_metrics()["insert_calls"] == 3
+    ids = {tuple(linha["insertId"] for linha in lote) for lote in requisicoes}
+    assert len(ids) == 1, "cada tentativa usou um insertId diferente"
+    (por_linha,) = ids
+    assert len(set(por_linha)) == 2, "linhas distintas dividiram o mesmo insertId"
+
+
+def test_retry_esgotado_da_lib_segue_transitorio(monkeypatch):
+    """`RetryError` tratado como permanente mandaria o item do replay ao poison."""
+    from google.api_core.exceptions import RetryError
+
+    module = _carregar_bigquery(
+        monkeypatch, "bq_retry_error", BIGQUERY_WRITE_TIMEOUT_SECONDS=10.0
+    )
+    _cliente_real(monkeypatch, module, _rede_fora)
+
+    with pytest.raises(RetryError) as capturado:
+        module._insert_rows_json_raw("proj.ds.tbl", [{"a": 1}])
+
+    assert module._e_falha_permanente(capturado.value) is False
 
 
 def test_falha_ao_mover_para_poison_nao_vira_laco_infinito(monkeypatch, app_context):
