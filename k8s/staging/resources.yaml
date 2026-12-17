@@ -49,7 +49,7 @@ spec:
               app: mcp
       containers:
         - name: mcp
-          image: ghcr.io/prefeitura-rio/app-mcp-server:88ed0b4a75a9b21cd18a5ee83ded5d5619070ea8@sha256:633ae66a71e191b11d3c84cae4195aa5409b08916775792e7aa39be858761115  # Updated by deploy-staging workflow
+          image: ghcr.io/prefeitura-rio/app-mcp-server:336af3f731b32abc03617aab991fcc7d25f445dc@sha256:5bbd1084110d6e86de9f2717745c60f4a4728bd6563ec1c60cf88d60c056f73c  # Updated by deploy-staging workflow
           ports:
             - containerPort: 80
           env:
