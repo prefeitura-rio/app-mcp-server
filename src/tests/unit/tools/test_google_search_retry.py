@@ -36,6 +36,7 @@ from src.observability import tracing
 # Idem: a configuração dos modelos é real (não depende do env) e precisa estar em
 # `sys.modules` antes do stub de `src.config`, que não é pacote.
 from src.config import gemini_search
+from src.middleware.request_context import contexto_de_request
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
@@ -335,6 +336,20 @@ def test_esgotamento_e_reportado_ao_interceptor(gemini):
     assert reported["status_code"] == 503
     assert "gemini_unavailable" in reported["error_message"]
     assert reported["source"]["function"] == "google_search"
+
+
+def test_esgotamento_reporta_o_usuario_da_request(gemini):
+    """CHATR-498 (148b): o `user_id` do report vem do contexto, não é fixo."""
+    with contexto_de_request({"user_id": "u-sintetico"}, "r1"):
+        gemini.run([server_error()])
+
+    assert gemini.reported_errors[0]["user_id"] == "u-sintetico"
+
+
+def test_esgotamento_fora_de_uma_request_reporta_unknown(gemini):
+    gemini.run([server_error()])
+
+    assert gemini.reported_errors[0]["user_id"] == "unknown"
 
 
 # Texto livre do cidadão que sobra depois de `redigir_query`: contexto de saúde e

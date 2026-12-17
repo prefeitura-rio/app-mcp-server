@@ -120,7 +120,6 @@ async def internal_request(
     }
 
     async with InterceptedHTTPClient(
-        user_id="unknown",
         source={"source": "mcp", "tool": "internal_request"},
         timeout=600.0,
     ) as client:

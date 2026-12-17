@@ -108,7 +108,6 @@ class SGRCAPIService:
 
         try:
             async with InterceptedHTTPClient(
-                user_id="unknown",
                 source={
                     "source": "mcp",
                     "tool": "multi_step_service",
@@ -534,7 +533,6 @@ class AddressAPIService:
         logger.info("Consultando o geocode do IPP")
 
         async with InterceptedHTTPClient(
-            user_id="unknown",
             source={
                 "source": "mcp",
                 "tool": "multi_step_service",
@@ -635,7 +633,6 @@ class AddressAPIService:
                 }
 
                 async with InterceptedHTTPClient(
-                    user_id="unknown",
                     source={
                         "source": "mcp",
                         "tool": "multi_step_service",

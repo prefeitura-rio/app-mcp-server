@@ -25,6 +25,7 @@ from src.observability import tracing  # noqa: F401
 
 # Idem: o `GeminiService` monta no boot o prompt de cada modelo da configuração.
 from src.config import gemini_search
+from src.middleware.request_context import contexto_de_request
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
@@ -204,6 +205,15 @@ def test_404_do_google_alerta_sem_nova_tentativa(resolve):
     assert resolve.reported[0]["status_code"] == 404
     assert resolve.reported[0]["error_message"] == "HTTP 404: Not Found"
     assert resolve.reported[0]["api_endpoint"] == URI
+
+
+def test_alerta_do_resolve_urls_leva_o_usuario_da_request(resolve):
+    """CHATR-498 (148b): o `user_id` do report vem do contexto, não é fixo."""
+    with contexto_de_request({"user_id": "u-sintetico"}, "r1"):
+        resolve.run(404, REDIRECT)
+    resolve.run(404, REDIRECT)
+
+    assert [r["user_id"] for r in resolve.reported] == ["u-sintetico", "unknown"]
 
 
 def test_429_nao_alerta_e_nao_retenta(resolve):

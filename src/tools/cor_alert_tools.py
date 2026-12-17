@@ -168,7 +168,6 @@ async def _get_neighborhood_from_reverse_geocode(lat: float, lng: float) -> dict
     try:
         params = {"latlng": f"{lat},{lng}", "key": GOOGLE_MAPS_API_KEY}
         async with InterceptedHTTPClient(
-            user_id="unknown",
             source={
                 "source": "mcp",
                 "tool": "cor_alert",
@@ -222,7 +221,6 @@ async def get_coordinates_google(address: str) -> dict:
         params = {"address": full_address, "key": GOOGLE_MAPS_API_KEY}
 
         async with InterceptedHTTPClient(
-            user_id="unknown",
             source={
                 "source": "mcp",
                 "tool": "cor_alert",
@@ -298,9 +296,6 @@ async def geocode_address(address: str) -> dict:
 
 @interceptor(
     source={"source": "mcp", "tool": "cor_alert"},
-    extract_user_id=lambda args, kwargs: (
-        kwargs.get("user_id") or (args[0] if args else "unknown")
-    ),
     free_text_params=_ARGUMENTOS_DO_RELATO,
 )
 async def create_cor_alert(

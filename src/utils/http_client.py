@@ -9,18 +9,20 @@ Classes:
 
 Uso async (padrão):
     async with InterceptedHTTPClient(
-        user_id="5521999999999",
         source={"source": "mcp", "tool": "search"}
     ) as client:
         response = await client.get(url, params=params)
 
 Uso sync:
     with InterceptedHTTPClient(
-        user_id="5521999999999",
         source={"source": "mcp", "tool": "geocoding"},
         sync=True
     ) as client:
         response = client.get(url, params=params)
+
+O `user_id` do report vem do contexto de request (`get_user_id()`), lido no
+momento do envio do erro. Só se passa `user_id=` para atribuir o erro a quem
+não é o usuário da chamada em curso (um rótulo como "sistema").
 """
 
 import asyncio
@@ -31,6 +33,7 @@ from typing import AbstractSet, Any, Dict, FrozenSet, Optional, Sequence, Union
 import httpx
 from loguru import logger
 
+from src.middleware.request_context import get_user_id
 from src.utils.error_interceptor import send_api_error
 from src.utils.pii import (
     CHAVES_CREDENCIAL,
@@ -172,7 +175,14 @@ class InterceptedHTTPClient:
     Suporta modo async (padrão) e sync via parâmetro.
 
     Args:
-        user_id: ID do usuário (WhatsApp number) para tracking
+        user_id: Opcional. Sem ele, o report ao interceptor leva o `user_id` do
+            contexto de request (`get_user_id()`), resolvido NO ENVIO do erro e
+            não na construção: um cliente que vive além de uma request (o do
+            `OAuth2TokenManager`, no `AppContext`) ou que é construído fora
+            dela reporta o usuário da request em que o erro acontece, e não o
+            da primeira chamada. Fora de uma tool call vale "unknown". Só passe
+            um valor para atribuir o erro a quem NÃO é o usuário da chamada em
+            curso (um rótulo como "sistema" ou "system").
         source: Dicionário identificando a origem do erro
         sync: Se True, usa modo síncrono. Padrão: False (async)
         free_text_fields: Nomes dos campos do corpo (json, data ou params) com
@@ -187,7 +197,6 @@ class InterceptedHTTPClient:
 
     Example - Async (padrão):
         >>> async with InterceptedHTTPClient(
-        ...     user_id="5521999999999",
         ...     source={"source": "mcp", "tool": "search"},
         ...     timeout=30.0,
         ... ) as client:
@@ -195,7 +204,6 @@ class InterceptedHTTPClient:
 
     Example - Sync:
         >>> with InterceptedHTTPClient(
-        ...     user_id="5521999999999",
         ...     source={"source": "mcp", "tool": "geocoding"},
         ...     sync=True,
         ...     timeout=10.0,
@@ -205,13 +213,16 @@ class InterceptedHTTPClient:
 
     def __init__(
         self,
-        user_id: str,
+        user_id: Optional[str] = None,
+        *,
         source: Dict[str, Any],
         sync: bool = False,
         free_text_fields: Sequence[str] = (),
         report_endpoint: Optional[str] = None,
         **httpx_kwargs,
     ):
+        # Só o valor explícito fica guardado; o do contexto é lido a cada report
+        # (ver `_user_id_do_report`), nunca congelado aqui.
         self.user_id = user_id
         self.source = source
         self.sync = sync
@@ -248,6 +259,16 @@ class InterceptedHTTPClient:
             self._client.close()
 
     # --- Error interception ---
+    def _user_id_do_report(self) -> str:
+        """`user_id` do report: o explícito, ou o do contexto NO MOMENTO do envio.
+
+        Lido a cada report, e não no construtor: o cliente pode ter sido criado
+        fora de uma request ou ser usado em várias, e o erro pertence à request
+        em que acontece. O `create_task` do envio síncrono copia o contexto, e a
+        leitura aqui acontece antes dele.
+        """
+        return self.user_id if self.user_id is not None else get_user_id()
+
     def _report_endpoint(self, url: Any) -> Optional[str]:
         """Endpoint como vai ao interceptor: o rótulo, se houver, e sem credenciais."""
         if self.report_endpoint is not None:
@@ -268,7 +289,7 @@ class InterceptedHTTPClient:
     ) -> None:
         """Envia erro para o interceptor de forma assíncrona, sem credenciais."""
         await send_api_error(
-            user_id=self.user_id,
+            user_id=self._user_id_do_report(),
             source=self.source,
             api_endpoint=self._report_endpoint(url),
             request_body=self._report_body(request_body),
@@ -290,7 +311,7 @@ class InterceptedHTTPClient:
             loop = asyncio.get_running_loop()
             loop.create_task(
                 send_api_error(
-                    user_id=self.user_id,
+                    user_id=self._user_id_do_report(),
                     source=self.source,
                     api_endpoint=self._report_endpoint(url),
                     request_body=self._report_body(request_body),
@@ -303,7 +324,7 @@ class InterceptedHTTPClient:
             try:
                 asyncio.run(
                     send_api_error(
-                        user_id=self.user_id,
+                        user_id=self._user_id_do_report(),
                         source=self.source,
                         api_endpoint=self._report_endpoint(url),
                         request_body=self._report_body(request_body),

@@ -780,7 +780,8 @@ async def test_download_pdf_darm_grava_pdf_e_encurta(monkeypatch):
     assert capturado["description"] == (
         "Documento para pagamento das cotas selecionadas do IPTU."
     )
-    assert capturado["user_id"] == "u2"
+    # O usuário do report vem do contexto de request, não de um parâmetro
+    assert "user_id" not in capturado
     assert capturado["source"] == module.ERROR_SOURCE
     assert capturado["expires_at"].endswith("Z")
 
@@ -908,7 +909,8 @@ async def test_pix_page_service_monta_pagina_e_encurta(monkeypatch):
 
     assert capturado["url"] == "https://storage.example/signed"
     assert capturado["title"] == "Pix para pagamento de cotas do IPTU"
-    assert capturado["user_id"] == "user-1"
+    # O usuário do report vem do contexto de request, não de um parâmetro
+    assert "user_id" not in capturado
     assert capturado["source"] == module.ERROR_SOURCE
     assert capturado["expires_at"].endswith("Z")
 
