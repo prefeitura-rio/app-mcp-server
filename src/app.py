@@ -24,7 +24,7 @@ from src.middleware.request_context import (
     RequestContextMiddleware,
     com_contexto_de_request,
 )
-from src.observability.metrics import setup_metrics
+from src.observability.metrics import get_metrics, setup_metrics
 from src.observability.tracing import (
     ToolCallTracingMiddleware,
     get_tracing,
@@ -156,7 +156,7 @@ def create_app() -> FastMCP:
     # `mcp.tool_call` já nasce enxergando `user_id`/`request_id`.
     mcp_middleware = [RequestContextMiddleware()]
     if (tracing_enabled or metrics_enabled) and not IS_LOCAL:
-        mcp_middleware.append(ToolCallTracingMiddleware(get_tracing()))
+        mcp_middleware.append(ToolCallTracingMiddleware(get_tracing(), get_metrics()))
 
     @asynccontextmanager
     async def health_lifespan(server):

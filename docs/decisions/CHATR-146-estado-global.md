@@ -167,7 +167,7 @@ Para [state.py](../../src/health/state.py), [external_tables.py](../../src/healt
 
 O bug do uptime foi corrigido: `uptime_seconds()` lê o `started_at` do `AppContext`, e o lifespan cria um contexto novo na entrada, então a medida parte do start efetivo do servidor, não do import. Sem lifespan (`mcp.run()` local, scripts, testes) parte da criação do contexto de processo por `get_app_context()`. Efeito colateral aceito: o contexto do lifespan nasce **não pronto** e só vira pronto no `set_ready(True)` dele (depois da sondagem inicial), em vez de herdar o `True` que o `create_app()` dá no import; como a uvicorn só abre o socket depois do startup do lifespan, nenhuma probe enxerga a diferença.
 
-`src/observability/metrics.py` segue o mesmo padrão de variáveis de módulo com `global` e ficou fora deste PR (um ajuste por PR). Tem card próprio: [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501).
+**Entregue no [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501).** `src/observability/metrics.py` segue o molde do `Tracing`: a classe `Metrics` tem `.enabled`, `.setup()` idempotente e os cinco instrumentos como atributos de instância, e a instância do processo (`get_metrics()`) fica **fora** do `AppContext`, pelo mesmo motivo (o `MeterProvider` é global e `create_app()` o configura no import, antes do lifespan). `setup_metrics()`, `is_metrics_enabled()`, `record_tool_call()`, `track_active_tool_call()` e `record_dependency_call()` viraram wrappers finos dela. O `ToolCallTracingMiddleware(tracing, metrics)` recebe as duas instâncias no construtor; os pontos de `mcp.dependency.*` (`check_redis` e o ciclo do Rock in Rio) são funções de módulo, sem onde receber a instância, e seguem chamando o wrapper, que a resolve a cada chamada. `reset_for_tests()` e `configure_for_test()` saíram: o teste constrói `Metrics(provider=MeterProvider(metric_readers=[leitor]))`. Nomes, unidades, descrições e atributos das séries não mudaram, e um teste de contrato os trava.
 
 ### D5 — health checks por closure (CHATR-151)
 
@@ -297,7 +297,7 @@ Todas as decisões estão entregues: D1 (#267, #272, #274), D2 (#270, #271, #273
 |---|---|---|
 | `_app_context` | [context.py](../../src/context.py) | O próprio holder ("Como o `AppContext` chega aos call sites") |
 | Caminho de escrita do BigQuery (`_write_executor`, `_flush_thread`, signal handlers) e `reset_bigquery_write_metrics()` | [bigquery.py](../../src/utils/bigquery.py) | [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499) (C1) |
-| `_metrics_enabled`, `_setup_attempted`, instrumentos e `reset_for_tests()` | [metrics.py](../../src/observability/metrics.py) | [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501) (molde do `Tracing`, D4) |
+| ~~`_metrics_enabled`, `_setup_attempted`, instrumentos e `reset_for_tests()`~~ | [metrics.py](../../src/observability/metrics.py) | Entregue no [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501) (D4) |
 | ~~`ERROR_SOURCE`, `API_STATUS_*`, `VERSION_PLACEHOLDER`~~ | IPTU, `tool_versioning.py` | Entregue no [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500) (D7) |
 | `_redacao_instalada`, `_google_adc_verdict` | `log.py`, `preflight.py` | Aceitos, ver "O que fica como está" |
 | Grupo 4 do 148b (`self.user_id` dos `api_service`) | workflows | Opcional, ver D2 |

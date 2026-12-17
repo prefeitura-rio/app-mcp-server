@@ -21,6 +21,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 from opentelemetry.trace import Status, StatusCode
 
 from src.observability import tracing
+from src.observability.metrics import Metrics
 
 # Valor sintético com cara de inscrição imobiliária: não pode aparecer em
 # nenhum span exportado.
@@ -63,7 +64,9 @@ def exportado(monkeypatch):
 
 def _servidor() -> FastMCP:
     mcp = FastMCP("teste-dev-640")
-    mcp.add_middleware(tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True)))
+    mcp.add_middleware(
+        tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True), Metrics())
+    )
 
     @mcp.tool
     def consultar(payload_json: str) -> str:

@@ -12,6 +12,7 @@ import pytest
 
 import src.observability.tracing as tracing
 from src.middleware.request_context import RequestContextMiddleware
+from src.observability.metrics import Metrics
 
 
 @pytest.fixture
@@ -310,7 +311,7 @@ async def test_middleware_e_passthrough_com_tracing_desligado(monkeypatch):
     async def _call_next(_ctx):
         return "ok"
 
-    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing())
+    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(), Metrics())
     resultado = await middleware.on_call_tool(_ContextoFalso(), _call_next)
 
     assert resultado == "ok"
@@ -328,7 +329,9 @@ async def test_middleware_registra_sucesso(monkeypatch):
     contexto = _ContextoFalso(
         name="equipments_instructions", arguments={"user_id": "usuario-sintetico-001"}
     )
-    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
+    middleware = tracing.ToolCallTracingMiddleware(
+        tracing.Tracing(enabled=True), Metrics()
+    )
     resultado = await _com_contexto_de_request(middleware, contexto, _call_next)
 
     span = tracer.spans["mcp.tool_call"][0]
@@ -351,7 +354,9 @@ async def test_span_le_o_user_id_do_contextvar_e_nao_dos_argumentos(monkeypatch)
         return "ok"
 
     contexto = _ContextoFalso(arguments={"user_id": "usuario-sintetico-001"})
-    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
+    middleware = tracing.ToolCallTracingMiddleware(
+        tracing.Tracing(enabled=True), Metrics()
+    )
     await middleware.on_call_tool(contexto, _call_next)
 
     span = tracer.spans["mcp.tool_call"][0]
@@ -369,7 +374,9 @@ async def test_middleware_marca_erro_e_reergue(monkeypatch):
     async def _call_next(_ctx):
         raise erro
 
-    middleware = tracing.ToolCallTracingMiddleware(tracing.Tracing(enabled=True))
+    middleware = tracing.ToolCallTracingMiddleware(
+        tracing.Tracing(enabled=True), Metrics()
+    )
     with pytest.raises(RuntimeError, match="tool quebrou"):
         await middleware.on_call_tool(_ContextoFalso(arguments=None), _call_next)
 

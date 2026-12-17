@@ -76,7 +76,7 @@ failure plus the Rollout's healthy replica count instead (Step 1 above).
    (`k8s/prod/resources.yaml` / `k8s/staging/resources.yaml`, `env:` block) —
    a reviewed PR, not a page-time hotfix, since `setup_metrics()`/
    `setup_tracing()` are designed to fail silently and never crash the app
-   (`src/observability/metrics.py:100-170`) precisely so a telemetry
+   (`src/observability/metrics.py:124-194`) precisely so a telemetry
    misconfiguration degrades observability, not availability.
 4. **Confirmed false positive (spans are actually flowing, e.g. verified via
    a manual SigNoz UI query)**: no remediation needed; this can happen if the
