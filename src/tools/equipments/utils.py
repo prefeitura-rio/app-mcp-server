@@ -19,7 +19,6 @@ def get_coords_from_nominatim_api(address: str) -> dict:
     params = {"q": address, "format": "json", "addressdetails": 1, "limit": 1}
     headers = {"User-Agent": "RioMCPServer/1.0 (equipments@rio)"}
     with InterceptedHTTPClient(
-        user_id="unknown",
         source={
             "source": "mcp",
             "tool": "equipments",
@@ -64,7 +63,6 @@ def get_coords_from_google_maps_api(address: str) -> dict:
     address = address + " - Rio de Janeiro, RJ"
     params = {"address": address, "key": env.GOOGLE_MAPS_API_KEY}
     with InterceptedHTTPClient(
-        user_id="unknown",
         source={
             "source": "mcp",
             "tool": "equipments",

@@ -7,12 +7,14 @@ original como fallback, e por isso a função devolve `None` em vez de propagar.
 """
 
 import datetime as dt
+import inspect
 
 import httpx
 import pytest
 
 import src.utils.http_client as http_client_mod
 import src.utils.short_url as short_url_mod
+from src.middleware.request_context import contexto_de_request
 from src.utils.http_client import InterceptedHTTPClient
 from src.utils.short_url import format_expires_at, get_short_url
 
@@ -91,7 +93,6 @@ async def test_encurta_e_monta_payload_completo(monkeypatch, env_encurtador):
         url="https://storage.example/signed",
         title="Titulo",
         description="Descricao",
-        user_id="user-1",
         source=SOURCE,
         expires_at="2026-05-11T12:00:00Z",
         image_url="https://example.com/image.png",
@@ -122,7 +123,6 @@ async def test_campos_opcionais_ficam_fora_do_payload(monkeypatch, env_encurtado
         url="https://storage.example/signed",
         title="Titulo",
         description="Descricao",
-        user_id="user-1",
         source=SOURCE,
     )
 
@@ -134,7 +134,10 @@ async def test_campos_opcionais_ficam_fora_do_payload(monkeypatch, env_encurtado
 
 
 @pytest.mark.asyncio
-async def test_source_e_user_id_chegam_ao_interceptor(monkeypatch, env_encurtador):
+async def test_source_chega_ao_interceptor_e_user_id_nao_e_repassado(
+    monkeypatch, env_encurtador
+):
+    """CHATR-498 (148b): o usuário do report vem do contexto, não do parâmetro."""
     captured = {}
     monkeypatch.setattr(
         short_url_mod, "InterceptedHTTPClient", fake_client_factory(captured)
@@ -144,12 +147,16 @@ async def test_source_e_user_id_chegam_ao_interceptor(monkeypatch, env_encurtado
         url="https://storage.example/signed",
         title="Titulo",
         description="Descricao",
-        user_id="user-1",
         source=SOURCE,
     )
 
-    assert captured["client_kwargs"]["user_id"] == "user-1"
     assert captured["client_kwargs"]["source"] == SOURCE
+    assert "user_id" not in captured["client_kwargs"]
+
+
+def test_get_short_url_nao_aceita_mais_user_id():
+    """O parâmetro saiu da assinatura: quem o passar tem de ser avisado."""
+    assert "user_id" not in inspect.signature(get_short_url).parameters
 
 
 @pytest.mark.asyncio
@@ -174,7 +181,6 @@ async def test_falha_devolve_none(monkeypatch, env_encurtador, response, error):
             url="url",
             title="title",
             description="description",
-            user_id="user-1",
             source=SOURCE,
         )
         is None
@@ -200,7 +206,6 @@ async def test_link_da_guia_nao_vai_para_o_log(monkeypatch, env_encurtador):
             url="https://storage.example/signed",
             title="Titulo",
             description="Descricao",
-            user_id="user-1",
             source=SOURCE,
         )
     finally:
@@ -255,13 +260,14 @@ async def test_status_de_erro_do_encurtador_alerta_o_monitoramento(
         short_url_mod, "InterceptedHTTPClient", client_com_transport(handler)
     )
 
-    short_url = await get_short_url(
-        url="https://storage.example/signed",
-        title="Titulo",
-        description="Descricao",
-        user_id="user-1",
-        source=SOURCE,
-    )
+    # O `user_id` não é repassado a `get_short_url`: o report o lê do contexto.
+    with contexto_de_request({"user_id": "user-1"}, "r1"):
+        short_url = await get_short_url(
+            url="https://storage.example/signed",
+            title="Titulo",
+            description="Descricao",
+            source=SOURCE,
+        )
 
     assert short_url is None
 
@@ -270,6 +276,28 @@ async def test_status_de_erro_do_encurtador_alerta_o_monitoramento(
     assert reportado["user_id"] == "user-1"
     assert reportado["source"] == SOURCE
     assert "falha no encurtador" in reportado["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_status_de_erro_fora_de_uma_request_reporta_unknown(
+    monkeypatch, env_encurtador, interceptor_spy
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="falha no encurtador")
+
+    monkeypatch.setattr(
+        short_url_mod, "InterceptedHTTPClient", client_com_transport(handler)
+    )
+
+    await get_short_url(
+        url="https://storage.example/signed",
+        title="Titulo",
+        description="Descricao",
+        source=SOURCE,
+    )
+
+    (reportado,) = interceptor_spy
+    assert reportado["user_id"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -287,7 +315,6 @@ async def test_sucesso_nao_alerta_o_monitoramento(
         url="https://storage.example/signed",
         title="Titulo",
         description="Descricao",
-        user_id="user-1",
         source=SOURCE,
     )
 

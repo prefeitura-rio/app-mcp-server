@@ -20,6 +20,7 @@ from loguru import logger
 from opentelemetry import trace
 
 from src.config import env
+from src.middleware.request_context import get_user_id
 from src.utils.json_utils import CustomJSONEncoder
 from src.utils.pii import (
     mascarar_ultimos_quatro,
@@ -639,7 +640,12 @@ def interceptor(
     Args:
         source: Dicionário base identificando a origem do erro (qualquer formato)
         error_types: Tuple de tipos de exceção a interceptar (padrão: (Exception,))
-        extract_user_id: Função para extrair user_id: (args, kwargs) -> str
+        extract_user_id: Função para extrair user_id: (args, kwargs) -> str.
+            Dispensável dentro de uma tool call: sem ela, o `user_id` é o do
+            contexto de request (`get_user_id()`), ou o do `self.user_id` / do
+            argumento `user_id` nomeado da função decorada, quando existirem.
+            Passe-a só para a função que pode rodar fora de uma tool call (loop
+            de background, worker) ou cujo usuário não é o da chamada em curso.
         extract_source: Função para extrair/modificar source: (args, kwargs, base_source) -> dict
             Permite adicionar informações dinâmicas ao source base.
         extract_input_body: Função que define o input_body do report: (args, kwargs) -> Any.
@@ -661,7 +667,6 @@ def interceptor(
     Example - Workflow:
         >>> @interceptor(
         ...     source={"source": "mcp", "tool": "multi_step_service", "workflow": "iptu_pagamento"},
-        ...     extract_user_id=lambda args, kwargs: args[0].user_id,
         ... )
         ... async def consultar_guias(self, inscricao: str):
         ...     return await self._fetch_guias(inscricao)
@@ -725,8 +730,10 @@ def interceptor(
 
         async def _handle_error(func, args, kwargs, e):
             """Handler interno para processar e reportar erros."""
-            # Extrai user_id
-            user_id = "unknown"
+            # Extrai user_id. O padrão é o do contexto de request, lido aqui, no
+            # momento do report ("unknown" fora de uma tool call); o `self.user_id`
+            # e o argumento `user_id` nomeado, quando existem, têm precedência.
+            user_id = get_user_id()
             if extract_user_id:
                 try:
                     user_id = extract_user_id(args, kwargs)

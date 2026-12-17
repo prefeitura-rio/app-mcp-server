@@ -53,7 +53,6 @@ class IPTUPixPageService:
             url=signed_url,
             title="Pix para pagamento de cotas do IPTU",
             description="Página para copiar o código Pix das cotas selecionadas.",
-            user_id=self.user_id,
             source=ERROR_SOURCE,
             expires_at=format_expires_at(expires_at),
         )

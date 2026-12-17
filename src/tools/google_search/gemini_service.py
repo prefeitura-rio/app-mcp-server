@@ -28,6 +28,7 @@ import re
 import time
 from collections import Counter
 
+from src.middleware.request_context import get_user_id
 from src.utils.log import logger
 from src.utils.pii import MARCADORES_QUERY
 from src.utils.error_interceptor import interceptor, send_api_error
@@ -959,7 +960,7 @@ class GeminiService:
         # o contexto livre da pergunta passaria inteiro. Vai o resumo, como no log
         # (DEV-277).
         await send_api_error(
-            user_id="unknown",
+            user_id=get_user_id(),
             source={"source": "mcp", "tool": "gemini", "function": "google_search"},
             api_endpoint=f"gemini:{model}:generate_content",
             request_body={"query_resumo": self._resumo_da_query(query)},
@@ -1097,7 +1098,7 @@ async def process_link(session, link: dict):
 
     async def report_final_error(status_code: int, error_message: str):
         await send_api_error(
-            user_id="unknown",
+            user_id=get_user_id(),
             source={"source": "mcp", "tool": "gemini", "function": "resolve_urls"},
             api_endpoint=uri,
             request_body=None,
@@ -1229,7 +1230,6 @@ async def resolve_urls(urls_to_resolve: List[Any]) -> Dict[str, str]:
     }
 
     async with InterceptedHTTPClient(
-        user_id="unknown",
         source={"source": "mcp", "tool": "gemini", "function": "resolve_urls"},
         timeout=GROUNDING_REDIRECT_TIMEOUT_SECONDS,
         follow_redirects=False,

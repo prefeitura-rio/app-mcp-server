@@ -42,7 +42,6 @@ async def get_short_url(
     title: str,
     description: str,
     *,
-    user_id: str,
     source: Dict[str, Any],
     expires_at: Optional[str] = None,
     image_url: Optional[str] = None,
@@ -55,7 +54,6 @@ async def get_short_url(
         url: URL de destino, para onde o link curto aponta.
         title: Título do link, exibido no preview.
         description: Descrição do link, exibida no preview.
-        user_id: Usuário do atendimento, para o interceptor de erros.
         source: Origem da chamada, no formato do InterceptedHTTPClient. Cada
             workflow tem o seu — não é derivável aqui.
         expires_at: Vencimento do link, via `format_expires_at`.
@@ -83,10 +81,8 @@ async def get_short_url(
         payload["short_path"] = short_path
 
     try:
-        async with InterceptedHTTPClient(
-            user_id=user_id,
-            source=source,
-        ) as client:
+        # O usuário do report ao interceptor vem do contexto de request.
+        async with InterceptedHTTPClient(source=source) as client:
             # O interceptor só reporta status HTTP quando recebe a lista de
             # códigos: sem ela, encurtador fora do ar (401 de token, 5xx) falha
             # em silêncio — o cidadão recebe a signed URL crua e o monitoramento

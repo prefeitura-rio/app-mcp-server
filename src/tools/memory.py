@@ -57,9 +57,6 @@ def _input_body_do_get(args: tuple, kwargs: dict) -> Dict[str, Any]:
 
 @interceptor(
     source={"source": "mcp", "tool": "memory"},
-    extract_user_id=lambda args, kwargs: (
-        kwargs.get("user_id") or (args[0] if args else "unknown")
-    ),
     extract_input_body=_input_body_do_get,
 )
 async def get_memories(
@@ -97,7 +94,6 @@ async def get_memories(
     headers = {"Authorization": await get_authorization_header()}
 
     async with InterceptedHTTPClient(
-        user_id=user_id,
         source={"source": "mcp", "tool": "memory"},
         timeout=120.0,
         report_endpoint=report_endpoint,
@@ -172,9 +168,6 @@ def _input_body_do_upsert(args: tuple, kwargs: dict) -> Dict[str, Any]:
 
 @interceptor(
     source={"source": "mcp", "tool": "memory"},
-    extract_user_id=lambda args, kwargs: (
-        kwargs.get("user_id") or (args[0] if args else "unknown")
-    ),
     extract_input_body=_input_body_do_upsert,
 )
 async def upsert_memory(
@@ -212,7 +205,6 @@ async def upsert_memory(
 
     # Tries to update the memory bank
     async with InterceptedHTTPClient(
-        user_id=user_id,
         source={"source": "mcp", "tool": "memory"},
         timeout=120.0,
         free_text_fields=_CAMPOS_DO_MEMORY_BANK,

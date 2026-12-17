@@ -1091,9 +1091,6 @@ async def save_response_in_bq_background(
 
 @interceptor(
     source={"source": "mcp", "tool": "bigquery"},
-    extract_user_id=lambda args, kwargs: (
-        kwargs.get("user_id") or (args[1] if len(args) > 1 else "unknown")
-    ),
     # Descrição, endereço e bairro são texto livre do cidadão (o bairro
     # normalizado é o informado, sem acento): no input_body vão só o tamanho e
     # os tipos de dado pessoal. Latitude e longitude localizam o cidadão: vão só

@@ -275,7 +275,6 @@ class IPTUAPIService:
                 # O token vai no client, e não em params, para que o httpx o inclua na
                 # query string sem que ele apareça no body reportado ao interceptor.
                 async with InterceptedHTTPClient(
-                    user_id=self.user_id,
                     source=ERROR_SOURCE,
                     proxy=self.proxy,
                     timeout=30.0,
@@ -663,7 +662,6 @@ class IPTUAPIService:
                 url=signed_url,
                 title="PDF para pagamento de cotas do IPTU",
                 description="Documento para pagamento das cotas selecionadas do IPTU.",
-                user_id=self.user_id,
                 source=ERROR_SOURCE,
                 expires_at=format_expires_at(expires_at),
             )
@@ -705,7 +703,6 @@ class IPTUAPIService:
             # interceptor (DEV-510) levam só a base, sem ela
             logger.info(f"Imovel info URL: {env.WA_IPTU_URL}/<inscricao>")
             async with InterceptedHTTPClient(
-                user_id=self.user_id,
                 source=ERROR_SOURCE,
                 timeout=30.0,
                 report_endpoint=f"{env.WA_IPTU_URL}/<inscricao>",
@@ -790,7 +787,6 @@ class IPTUAPIService:
 
         try:
             async with InterceptedHTTPClient(
-                user_id=self.user_id,
                 source=ERROR_SOURCE,
                 timeout=30.0,
                 proxy=self.proxy,
