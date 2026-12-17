@@ -132,6 +132,83 @@ async def test_keycloak_sem_configuracao_e_pulado(fake_env):
     assert await checks.check_keycloak_jwks() is CheckStatus.SKIPPED
 
 
+class _RespostaJWKS:
+    def __init__(self, status_code):
+        self.status_code = status_code
+
+
+def _mock_get_jwks(monkeypatch, resultado_por_url):
+    """`httpx.AsyncClient.get` devolve o status (ou levanta a exceção)
+    configurado para cada URL de JWKS."""
+    import httpx
+
+    async def fake_get(self, url, *args, **kwargs):
+        resultado = resultado_por_url[url]
+        if isinstance(resultado, Exception):
+            raise resultado
+        return _RespostaJWKS(resultado)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+
+_V1 = "https://auth.example.org/auth/realms/v1"
+_V2 = "https://id.example.org/realms/v2"
+_V1_JWKS = _V1 + "/certs"
+_V2_JWKS = _V2 + "/certs"
+
+
+@pytest.mark.asyncio
+async def test_keycloak_com_dois_realms_no_ar_vira_up(fake_env, monkeypatch):
+    fake_env.KEYCLOAK_ISSUER = f"{_V1},{_V2}"
+    fake_env.KEYCLOAK_JWKS_URI = f"{_V1_JWKS},{_V2_JWKS}"
+    _mock_get_jwks(monkeypatch, {_V1_JWKS: 200, _V2_JWKS: 200})
+
+    assert await checks.check_keycloak_jwks() is CheckStatus.UP
+
+
+@pytest.mark.asyncio
+async def test_keycloak_aponta_o_realm_que_falhou(fake_env, monkeypatch):
+    import httpx
+
+    fake_env.KEYCLOAK_ISSUER = f"{_V1},{_V2}"
+    fake_env.KEYCLOAK_JWKS_URI = f"{_V1_JWKS},{_V2_JWKS}"
+    _mock_get_jwks(
+        monkeypatch, {_V1_JWKS: httpx.ConnectError("recusada"), _V2_JWKS: 503}
+    )
+
+    with pytest.raises(HealthCheckError) as exc:
+        await checks.check_keycloak_jwks()
+
+    assert "auth.example.org: ConnectError" in str(exc.value)
+    assert "id.example.org: HTTP 503" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_keycloak_com_listas_desparelhadas_fica_down(fake_env):
+    """Lista inválida desliga o JWT de todos os realms: precisa aparecer."""
+    fake_env.KEYCLOAK_ISSUER = f"{_V1},{_V2}"
+    fake_env.KEYCLOAK_JWKS_URI = _V1_JWKS
+
+    with pytest.raises(HealthCheckError) as exc:
+        await checks.check_keycloak_jwks()
+
+    assert "configuração inválida" in str(exc.value)
+    assert "example.org" not in str(exc.value)
+
+
+def test_timeout_da_sonda_do_jwks_fica_abaixo_do_timeout_do_check(fake_env):
+    """Se fossem iguais, o `wait_for` do registro cortaria a sonda antes de
+    ela montar a mensagem com o host que não respondeu."""
+    from src.health.registry import HealthRegistry
+
+    registry = HealthRegistry()
+    mcp = types.SimpleNamespace(get_tools=AsyncMock(return_value={"t": 1}))
+    checks.register_default_checks(mcp, registry)
+
+    timeout_do_check = registry._checks["keycloak_jwks"].timeout_s
+    assert checks.JWKS_PROBE_TIMEOUT_S < timeout_do_check
+
+
 @pytest.mark.asyncio
 async def test_tool_registry_com_tools_vira_up():
     mcp = types.SimpleNamespace(get_tools=AsyncMock(return_value={"alguma_tool": 1}))

@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import json
 
+from collections.abc import Collection
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import Request
@@ -20,6 +21,7 @@ from src.utils.log import logger
 from src.config.settings import Settings
 from src.middleware.http_guard import require_authenticated
 from src.middleware.hybrid_verifier import HybridTokenVerifier
+from src.middleware.keycloak_verifier import KeycloakRealm, parse_keycloak_realms
 from src.middleware.request_context import (
     RequestContextMiddleware,
     com_contexto_de_request,
@@ -93,6 +95,42 @@ else:
 TOOL_VERSION = get_tool_version_from_file()["version"]
 
 
+def _resolver_realms_do_keycloak(
+    issuers: str | None,
+    jwks_uris: str | None,
+    trusted_clients: Collection[str],
+) -> tuple[KeycloakRealm, ...]:
+    """Realms aceitos pelo `HybridTokenVerifier`, com os avisos de startup.
+
+    Configuração inválida desliga o JWT de todos os realms (só `VALID_TOKENS`
+    passa) e sai como ERROR; o check `keycloak_jwks` também fica DOWN. As
+    URLs de issuer não são segredo: logá-las mostra no startup quais realms o
+    pod aceita, o que faltou no incidente de 08/12 (CHATR-497).
+
+    O logger é loguru: a mensagem é montada antes (f-string), não com `%`.
+    """
+    try:
+        realms = parse_keycloak_realms(issuers, jwks_uris)
+    except ValueError as exc:
+        logger.error(
+            f"Configuração do Keycloak inválida ({exc}): autenticação via JWT "
+            "DESATIVADA até KEYCLOAK_ISSUER e KEYCLOAK_JWKS_URI formarem pares "
+            "— só o token estático (VALID_TOKENS) será aceito."
+        )
+        return ()
+    if realms:
+        logger.info(
+            f"Autenticação via JWT ativa para {len(realms)} issuer(s): "
+            + ", ".join(realm.issuer for realm in realms)
+        )
+        if not trusted_clients:
+            logger.warning(
+                "KEYCLOAK_ISSUER configurado sem KEYCLOAK_TRUSTED_CLIENTS: "
+                "qualquer client válido do realm será aceito."
+            )
+    return realms
+
+
 def create_app() -> FastMCP:
     """
     Cria e configura a aplicação FastMCP.
@@ -113,27 +151,14 @@ def create_app() -> FastMCP:
             if isinstance(valid_tokens, str)
             else valid_tokens
         )
-        keycloak_partially_configured = bool(env.KEYCLOAK_ISSUER) != bool(
-            env.KEYCLOAK_JWKS_URI
+        keycloak_realms = _resolver_realms_do_keycloak(
+            env.KEYCLOAK_ISSUER,
+            env.KEYCLOAK_JWKS_URI,
+            env.KEYCLOAK_TRUSTED_CLIENTS,
         )
-        if keycloak_partially_configured:
-            logger.warning(
-                "Configuração do Keycloak incompleta (KEYCLOAK_ISSUER=%r, "
-                "KEYCLOAK_JWKS_URI=%r): autenticação via JWT permanecerá "
-                "DESATIVADA até ambos estarem preenchidos — só o token "
-                "estático (VALID_TOKENS) será aceito.",
-                bool(env.KEYCLOAK_ISSUER),
-                bool(env.KEYCLOAK_JWKS_URI),
-            )
-        elif env.KEYCLOAK_ISSUER and not env.KEYCLOAK_TRUSTED_CLIENTS:
-            logger.warning(
-                "KEYCLOAK_ISSUER configurado sem KEYCLOAK_TRUSTED_CLIENTS: "
-                "qualquer client válido do realm será aceito."
-            )
         auth_provider = HybridTokenVerifier(
             static_tokens=static_tokens,
-            jwks_uri=env.KEYCLOAK_JWKS_URI,
-            issuer=env.KEYCLOAK_ISSUER,
+            realms=keycloak_realms,
             allowed_azp=env.KEYCLOAK_TRUSTED_CLIENTS,
         )
 

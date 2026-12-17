@@ -193,6 +193,10 @@ GOVBR_AUTH_STATE_TTL = int(
 # atuar como Resource Server (novo consumidor: Salesforce via OAuth 2.0).
 # Enquanto ausentes, a autenticação permanece 100% baseada em VALID_TOKENS
 # (token estático) — ver HybridTokenVerifier em src/middleware/hybrid_verifier.py.
+# As duas aceitam uma lista separada por vírgula, pareada por posição, para
+# aceitar mais de um realm durante uma migração de issuer (CHATR-497); o
+# pareamento é feito por `parse_keycloak_realms` em
+# src/middleware/keycloak_verifier.py.
 KEYCLOAK_JWKS_URI = getenv_or_action("KEYCLOAK_JWKS_URI", action="ignore")
 KEYCLOAK_ISSUER = getenv_or_action("KEYCLOAK_ISSUER", action="ignore")
 

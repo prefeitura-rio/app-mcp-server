@@ -90,12 +90,10 @@ async def test_static_token_authenticates_without_keycloak_configured(monkeypatc
     module = load_hybrid_verifier_module(monkeypatch)
     verifier = module.HybridTokenVerifier(
         static_tokens=["abc123", "def456"],
-        jwks_uri=None,
-        issuer=None,
         allowed_azp=[],
     )
 
-    assert verifier._jwt_verifier is None
+    assert verifier._jwt_verifiers == {}
 
     result = await verifier.verify_token("abc123")
 
@@ -115,8 +113,7 @@ async def test_valid_jwt_with_allowed_azp_authenticates(monkeypatch):
 
     verifier = module.HybridTokenVerifier(
         static_tokens=["legacy-token"],
-        jwks_uri=FAKE_JWKS_URI,
-        issuer=FAKE_ISSUER,
+        realms=[module.KeycloakRealm(FAKE_ISSUER, FAKE_JWKS_URI)],
         allowed_azp=["salesforce-mcp-client"],
     )
     token = key_pair.create_token(
@@ -140,8 +137,7 @@ async def test_jwt_with_disallowed_azp_is_rejected(monkeypatch):
 
     verifier = module.HybridTokenVerifier(
         static_tokens=["legacy-token"],
-        jwks_uri=FAKE_JWKS_URI,
-        issuer=FAKE_ISSUER,
+        realms=[module.KeycloakRealm(FAKE_ISSUER, FAKE_JWKS_URI)],
         allowed_azp=["salesforce-mcp-client"],
     )
     token = key_pair.create_token(
@@ -163,8 +159,7 @@ async def test_jwt_with_invalid_signature_is_rejected(monkeypatch):
 
     verifier = module.HybridTokenVerifier(
         static_tokens=["legacy-token"],
-        jwks_uri=FAKE_JWKS_URI,
-        issuer=FAKE_ISSUER,
+        realms=[module.KeycloakRealm(FAKE_ISSUER, FAKE_JWKS_URI)],
         allowed_azp=["salesforce-mcp-client"],
     )
     forged_token = attacker_key_pair.create_token(
@@ -189,12 +184,10 @@ async def test_no_keycloak_config_never_touches_network(monkeypatch):
     module = load_hybrid_verifier_module(monkeypatch)
     verifier = module.HybridTokenVerifier(
         static_tokens=["legacy-token"],
-        jwks_uri=None,
-        issuer=None,
         allowed_azp=[],
     )
 
-    assert verifier._jwt_verifier is None
+    assert verifier._jwt_verifiers == {}
     result = await verifier.verify_token("legacy-token")
     assert result is not None
     assert result.claims["auth_method"] == "static"
@@ -211,8 +204,7 @@ async def test_static_token_still_works_when_keycloak_also_configured(monkeypatc
 
     verifier = module.HybridTokenVerifier(
         static_tokens=["legacy-static-token-xyz"],
-        jwks_uri=FAKE_JWKS_URI,
-        issuer=FAKE_ISSUER,
+        realms=[module.KeycloakRealm(FAKE_ISSUER, FAKE_JWKS_URI)],
         allowed_azp=["salesforce-mcp-client"],
     )
 
@@ -245,3 +237,111 @@ async def test_azp_constrained_verifier_accepts_any_client_when_allowlist_empty(
 
     assert result is not None
     assert result.claims["azp"] == "qualquer-client"
+
+
+# --- Vários realms ao mesmo tempo (CHATR-497) -------------------------------
+
+FAKE_ISSUER_V2 = "https://id.example.org/realms/rio"
+FAKE_JWKS_URI_V2 = "https://id.example.org/realms/rio/protocol/openid-connect/certs"
+
+
+def mock_jwks_por_url(monkeypatch, chaves_por_url):
+    """Cada URL de JWKS devolve só as chaves do seu realm; anota as URLs
+    consultadas para o teste afirmar quais realms foram tocados."""
+    payloads = {
+        url: {"keys": [JsonWebKey.import_key(pem, {"kty": "RSA"}).as_dict()]}
+        for url, pem in chaves_por_url.items()
+    }
+    consultadas = []
+
+    async def fake_get(self, url, *args, **kwargs):
+        consultadas.append(str(url))
+        return _FakeJWKSResponse(payloads[str(url)])
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    return consultadas
+
+
+def _verificador_dois_realms(module):
+    return module.HybridTokenVerifier(
+        static_tokens=["legacy-token"],
+        realms=[
+            module.KeycloakRealm(FAKE_ISSUER, FAKE_JWKS_URI),
+            module.KeycloakRealm(FAKE_ISSUER_V2, FAKE_JWKS_URI_V2),
+        ],
+        allowed_azp=["salesforce-mcp-client"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_aceita_token_de_cada_um_dos_dois_realms(monkeypatch):
+    module = load_hybrid_verifier_module(monkeypatch)
+    chave_v1, chave_v2 = RSAKeyPair.generate(), RSAKeyPair.generate()
+    consultadas = mock_jwks_por_url(
+        monkeypatch,
+        {FAKE_JWKS_URI: chave_v1.public_key, FAKE_JWKS_URI_V2: chave_v2.public_key},
+    )
+    verifier = _verificador_dois_realms(module)
+
+    token_v1 = chave_v1.create_token(
+        issuer=FAKE_ISSUER, additional_claims={"azp": "salesforce-mcp-client"}
+    )
+    token_v2 = chave_v2.create_token(
+        issuer=FAKE_ISSUER_V2, additional_claims={"azp": "salesforce-mcp-client"}
+    )
+
+    resultado_v1 = await verifier.verify_token(token_v1)
+    resultado_v2 = await verifier.verify_token(token_v2)
+
+    assert resultado_v1 is not None and resultado_v1.claims["iss"] == FAKE_ISSUER
+    assert resultado_v2 is not None and resultado_v2.claims["iss"] == FAKE_ISSUER_V2
+    assert resultado_v1.claims["auth_method"] == "oauth"
+    # Cada token só consultou o JWKS do próprio realm.
+    assert consultadas == [FAKE_JWKS_URI, FAKE_JWKS_URI_V2]
+
+
+@pytest.mark.asyncio
+async def test_token_de_um_realm_assinado_pela_chave_do_outro_e_rejeitado(monkeypatch):
+    module = load_hybrid_verifier_module(monkeypatch)
+    chave_v1, chave_v2 = RSAKeyPair.generate(), RSAKeyPair.generate()
+    mock_jwks_por_url(
+        monkeypatch,
+        {FAKE_JWKS_URI: chave_v1.public_key, FAKE_JWKS_URI_V2: chave_v2.public_key},
+    )
+    verifier = _verificador_dois_realms(module)
+
+    # Diz ser do v2, mas foi assinado com a chave do v1.
+    token_cruzado = chave_v1.create_token(
+        issuer=FAKE_ISSUER_V2, additional_claims={"azp": "salesforce-mcp-client"}
+    )
+
+    assert await verifier.verify_token(token_cruzado) is None
+
+
+@pytest.mark.asyncio
+async def test_issuer_fora_da_lista_e_rejeitado_sem_ir_a_rede(monkeypatch):
+    module = load_hybrid_verifier_module(monkeypatch)
+    consultadas = mock_jwks_por_url(monkeypatch, {})
+    verifier = _verificador_dois_realms(module)
+
+    token = RSAKeyPair.generate().create_token(
+        issuer="https://outro.example.org/realms/x",
+        additional_claims={"azp": "salesforce-mcp-client"},
+    )
+
+    assert await verifier.verify_token(token) is None
+    assert consultadas == []
+
+
+@pytest.mark.asyncio
+async def test_token_estatico_nao_consulta_jwks_com_realms_configurados(monkeypatch):
+    module = load_hybrid_verifier_module(monkeypatch)
+    consultadas = mock_jwks_por_url(monkeypatch, {})
+    verifier = _verificador_dois_realms(module)
+
+    resultado = await verifier.verify_token("legacy-token")
+
+    assert resultado is not None
+    assert resultado.claims["auth_method"] == "static"
+    assert await verifier.verify_token("desconhecido") is None
+    assert consultadas == []
