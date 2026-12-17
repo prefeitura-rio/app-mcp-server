@@ -202,6 +202,8 @@ Dois desvios do escopo original, ambos deliberados:
 
 **Sobras, entregues no #265.** Também ficaram congelados `_MENSAGENS`, `APP_OFICIAL` (a resposta devolve `dict(APP_OFICIAL)`), `FRASE_POR_CONTEXTO`, `_MENSAGEM_POR_MOTIVO`, `MARCADORES_QUERY`, `REQUIRED_ENV_VARS_BY_AUTH_MODE` e `SOURCE_V2` (`MappingProxyType`), além de `KEYCLOAK_TRUSTED_CLIENTS` e `EXCLUDED_TOOLS` (`frozenset`). O `ERROR_SOURCE` do IPTU **segue `dict`**: o encoder do error interceptor serializaria um `MappingProxyType` como a string `"mappingproxy"`, sem erro. Ensinar o interceptor a aceitar `Mapping` e congelar o que sobrou (`ERROR_SOURCE`, `API_STATUS_TRANSITORIOS`/`API_STATUS_ALERTA`, `VERSION_PLACEHOLDER`) ficou para [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500).
 
+**Entregue no [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500).** O `_InterceptorJSONEncoder` converte `Mapping` em `dict`, e o `input_body` e o `serialize_source` também aceitam `Mapping`. O `CustomJSONEncoder` compartilhado não mudou, então a DLQ e o BigQuery seguem falhando alto. Viraram `MappingProxyType` os três `ERROR_SOURCE` (IPTU `api_service` e `pix_page_service`, e o da Dívida Ativa, atributo de classe sem uso) e o `VERSION_PLACEHOLDER`. As funções de `tool_versioning.py` devolvem `dict(VERSION_PLACEHOLDER)`, porque o retorno entra na resposta das tools. `API_STATUS_TRANSITORIOS`/`API_STATUS_ALERTA` viraram `frozenset`.
+
 Correção de passagem, na mesma linha do problema que o D7 ataca: `_SENSITIVE_QUERY_RE` era compilado a partir de `'|'.join(SENSITIVE_KEYS)` sobre um `set`, cuja ordem de iteração de strings varia entre processos (hash randomization) — o padrão compilado mudava a cada boot. O resultado da redação é o mesmo, mas o `sorted()` torna o comportamento reproduzível entre um pod e outro.
 
 ## O que fica como está
@@ -296,6 +298,6 @@ Todas as decisões estão entregues: D1 (#267, #272, #274), D2 (#270, #271, #273
 | `_app_context` | [context.py](../../src/context.py) | O próprio holder ("Como o `AppContext` chega aos call sites") |
 | Caminho de escrita do BigQuery (`_write_executor`, `_flush_thread`, signal handlers) e `reset_bigquery_write_metrics()` | [bigquery.py](../../src/utils/bigquery.py) | [CHATR-499](https://iplanrio-pcrj.atlassian.net/browse/CHATR-499) (C1) |
 | `_metrics_enabled`, `_setup_attempted`, instrumentos e `reset_for_tests()` | [metrics.py](../../src/observability/metrics.py) | [CHATR-501](https://iplanrio-pcrj.atlassian.net/browse/CHATR-501) (molde do `Tracing`, D4) |
-| `ERROR_SOURCE`, `API_STATUS_*`, `VERSION_PLACEHOLDER` (constantes mutáveis, sem `global`) | IPTU, `tool_versioning.py` | [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500) (D7) |
+| ~~`ERROR_SOURCE`, `API_STATUS_*`, `VERSION_PLACEHOLDER`~~ | IPTU, `tool_versioning.py` | Entregue no [CHATR-500](https://iplanrio-pcrj.atlassian.net/browse/CHATR-500) (D7) |
 | `_redacao_instalada`, `_google_adc_verdict` | `log.py`, `preflight.py` | Aceitos, ver "O que fica como está" |
 | Grupo 4 do 148b (`self.user_id` dos `api_service`) | workflows | Opcional, ver D2 |

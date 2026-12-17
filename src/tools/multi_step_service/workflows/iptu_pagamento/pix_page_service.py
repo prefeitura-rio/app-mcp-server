@@ -4,6 +4,7 @@ Serviço para geração do link temporário da página Pix de IPTU.
 
 import datetime as dt
 import uuid
+from types import MappingProxyType
 from typing import Optional
 
 from src.tools.multi_step_service.workflows.iptu_pagamento.pix_page import (
@@ -15,11 +16,14 @@ from src.utils.short_url import format_expires_at, get_short_url
 
 PIX_PAGE_TTL_HOURS = 24
 
-ERROR_SOURCE = {
-    "source": "mcp",
-    "tool": "multi_step_service",
-    "workflow": "iptu_pagamento",
-}
+# Congelada (CHATR-500): o `error_interceptor` serializa `Mapping`.
+ERROR_SOURCE = MappingProxyType(
+    {
+        "source": "mcp",
+        "tool": "multi_step_service",
+        "workflow": "iptu_pagamento",
+    }
+)
 
 
 class IPTUPixPageService:

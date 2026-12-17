@@ -11,7 +11,8 @@ função devolve `None` em vez de propagar exceção.
 """
 
 import datetime as dt
-from typing import Any, Dict, Optional
+from collections.abc import Mapping
+from typing import Any, Optional
 
 import httpx
 from loguru import logger
@@ -42,7 +43,7 @@ async def get_short_url(
     title: str,
     description: str,
     *,
-    source: Dict[str, Any],
+    source: Mapping[str, Any],
     expires_at: Optional[str] = None,
     image_url: Optional[str] = None,
     short_path: Optional[str] = None,

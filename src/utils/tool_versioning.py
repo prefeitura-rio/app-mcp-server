@@ -8,13 +8,20 @@ from pathlib import Path
 import subprocess
 from datetime import datetime
 import argparse
+from types import MappingProxyType
 
 UTILS_PATH = Path("src/utils")
-VERSION_PLACEHOLDER = {
-    "version": "vERROR",
-    "last_updated": datetime.now().isoformat(),
-    "description": "Tool version for cache invalidation",
-}
+# Congelada (CHATR-500). As funções abaixo devolvem `dict(VERSION_PLACEHOLDER)`,
+# nunca o `MappingProxyType`: o retorno vai para dentro da resposta das tools
+# (`add_tool_version`) e daí para a serialização do FastMCP, e quem o recebe
+# pode mutá-lo sem tocar na constante.
+VERSION_PLACEHOLDER = MappingProxyType(
+    {
+        "version": "vERROR",
+        "last_updated": datetime.now().isoformat(),
+        "description": "Tool version for cache invalidation",
+    }
+)
 
 
 def get_git_commit_hash():
@@ -43,9 +50,9 @@ def get_current_version():
                 version_data = json.load(f)
                 return version_data
         else:
-            return VERSION_PLACEHOLDER
+            return dict(VERSION_PLACEHOLDER)
     except Exception:
-        return VERSION_PLACEHOLDER
+        return dict(VERSION_PLACEHOLDER)
 
 
 def update_version():
@@ -92,9 +99,9 @@ def get_tool_version_from_file() -> dict:
                 version_data = json.load(f)
                 return version_data
         else:
-            return VERSION_PLACEHOLDER
+            return dict(VERSION_PLACEHOLDER)
     except Exception:
-        return VERSION_PLACEHOLDER
+        return dict(VERSION_PLACEHOLDER)
 
 
 def add_tool_version(response: Any) -> Dict[str, Any]:

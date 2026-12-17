@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import traceback as tb
+from collections.abc import Mapping
 from typing import Any, Callable, Dict, Optional, Sequence, Set
 
 import httpx
@@ -153,6 +154,13 @@ class _InterceptorJSONEncoder(CustomJSONEncoder):
     Qualquer outro tipo vira só o nome da classe, como `_handle_error` já faz
     com os argumentos de topo -- nenhum valor cru de objeto desconhecido sai
     do processo por aqui.
+
+    `Mapping` que não é `dict` (o `MappingProxyType` das constantes congeladas,
+    como o `ERROR_SOURCE` do IPTU) vira `dict`. Sem isso o fallback abaixo o
+    serializaria como a string "mappingproxy", sem erro nem log, e o campo
+    `source` do report sairia corrompido (CHATR-500). Fica aqui, e não no
+    `CustomJSONEncoder`, para não mudar a DLQ e a gravação no BigQuery, que
+    seguem falhando alto diante de um tipo que não conhecem.
     """
 
     def default(self, obj):
@@ -160,6 +168,8 @@ class _InterceptorJSONEncoder(CustomJSONEncoder):
             return super().default(obj)
         except TypeError:
             pass
+        if isinstance(obj, Mapping):
+            return dict(obj)
         if isinstance(obj, _QUERY_PARAMETER_TYPES):
             return _describe_query_parameter(obj)
         return type(obj).__name__
@@ -173,11 +183,11 @@ def _build_interceptor_payload(
     http_status_code: int,
     error_message: str,
     traceback: Optional[str],
-    source: Optional[Dict[str, Any]],
+    source: Optional[Mapping[str, Any]],
 ) -> Dict[str, Any]:
     """Monta o payload enviado ao interceptor. Pode levantar; quem chama trata."""
     # Serializa input_body para string JSON se necessário
-    if isinstance(input_body, (dict, list)):
+    if isinstance(input_body, (Mapping, list)):
         input_body_str = json.dumps(
             input_body, ensure_ascii=False, cls=_InterceptorJSONEncoder
         )
@@ -237,7 +247,7 @@ async def send_error_to_interceptor(
     http_status_code: int,
     error_message: str,
     traceback: Optional[str] = None,
-    source: Optional[Dict[str, Any]] = None,
+    source: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     """
     Envia um erro para o error interceptor de forma assíncrona.
@@ -337,7 +347,7 @@ async def send_error_to_interceptor(
         return False
 
 
-def serialize_source(source: Dict[str, Any]) -> str:
+def serialize_source(source: Mapping[str, Any]) -> str:
     """
     Serializa qualquer dicionário source para uma string legível.
 
@@ -363,7 +373,7 @@ def serialize_source(source: Dict[str, Any]) -> str:
     parts = []
 
     def add_value(key: str, value: Any):
-        if isinstance(value, dict):
+        if isinstance(value, Mapping):
             # Para dicts nested, adiciona cada chave com prefixo
             for k, v in value.items():
                 add_value(f"{key}.{k}", v)
@@ -380,7 +390,7 @@ def serialize_source(source: Dict[str, Any]) -> str:
 
 async def send_api_error(
     user_id: str,
-    source: Dict[str, Any],
+    source: Mapping[str, Any],
     api_endpoint: str,
     request_body: Any,
     status_code: int,
@@ -445,7 +455,7 @@ async def send_api_error(
 
 async def send_general_error(
     user_id: str,
-    source: Dict[str, Any],
+    source: Mapping[str, Any],
     error_type: str,
     error_message: str,
     traceback: Optional[str] = None,
@@ -622,7 +632,7 @@ def _build_input_body(
 
 
 def interceptor(
-    source: Dict[str, Any],
+    source: Mapping[str, Any],
     error_types: tuple = (Exception,),
     extract_user_id: Optional[Callable] = None,
     extract_source: Optional[Callable] = None,

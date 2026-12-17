@@ -28,7 +28,7 @@ não é o usuário da chamada em curso (um rótulo como "sistema").
 import asyncio
 import traceback as tb
 from collections.abc import Mapping
-from typing import AbstractSet, Any, Dict, FrozenSet, Optional, Sequence, Union
+from typing import AbstractSet, Any, FrozenSet, Optional, Sequence, Union
 
 import httpx
 from loguru import logger
@@ -215,7 +215,7 @@ class InterceptedHTTPClient:
         self,
         user_id: Optional[str] = None,
         *,
-        source: Dict[str, Any],
+        source: Mapping[str, Any],
         sync: bool = False,
         free_text_fields: Sequence[str] = (),
         report_endpoint: Optional[str] = None,
