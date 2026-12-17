@@ -24,6 +24,8 @@ def divida_module(monkeypatch):
     env_module = types.SimpleNamespace(
         CHATBOT_PGM_API_URL="https://pgm.example.local",
         CHATBOT_PGM_ACCESS_KEY="secret-key",
+        PGM_TOTAL_BUDGET_SECONDS=50.0,
+        PGM_TOKEN_TIMEOUT_SECONDS=15.0,
     )
     logger = types.SimpleNamespace(
         info=lambda *_args, **_kwargs: None, error=lambda *_args, **_kwargs: None
@@ -53,7 +55,7 @@ def divida_module(monkeypatch):
 async def test_pgm_api_success_and_error_paths(divida_module, monkeypatch):
     calls = []
 
-    async def fake_internal_request(url, method, request_kwargs):
+    async def fake_internal_request(url, method, request_kwargs, **_kwargs):
         calls.append((url, method, request_kwargs))
         if url.endswith("/security/token"):
             return {"access_token": "token-123"}
@@ -71,14 +73,14 @@ async def test_pgm_api_success_and_error_paths(divida_module, monkeypatch):
     assert calls[0][0].endswith("/security/token")
     assert calls[1][2]["headers"]["Authorization"] == "Bearer token-123"
 
-    async def fake_missing_token(url, method, request_kwargs):
+    async def fake_missing_token(url, method, request_kwargs, **_kwargs):
         return {"error": "invalid"}
 
     monkeypatch.setattr(divida_module, "internal_request", fake_missing_token)
     with pytest.raises(Exception, match="Failed to get PGM access token"):
         await divida_module.pgm_api(endpoint="v2/teste", consumidor="x", data={})
 
-    async def fake_business_error(url, method, request_kwargs):
+    async def fake_business_error(url, method, request_kwargs, **_kwargs):
         if url.endswith("/security/token"):
             return {"access_token": "token-123"}
         return {
@@ -95,7 +97,7 @@ async def test_pgm_api_success_and_error_paths(divida_module, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_pgm_api_none_timeout_and_timeout_message(divida_module, monkeypatch):
-    async def fake_none_response(url, method, request_kwargs):
+    async def fake_none_response(url, method, request_kwargs, **_kwargs):
         if url.endswith("/security/token"):
             return {"access_token": "token-123"}
         return None
@@ -104,7 +106,7 @@ async def test_pgm_api_none_timeout_and_timeout_message(divida_module, monkeypat
     result = await divida_module.pgm_api(endpoint="v2/teste", consumidor="x", data={})
     assert result == {"success": True}
 
-    async def fake_timeout(url, method, request_kwargs):
+    async def fake_timeout(url, method, request_kwargs, **_kwargs):
         raise TimeoutError("boom")
 
     monkeypatch.setattr(divida_module, "internal_request", fake_timeout)
@@ -112,7 +114,7 @@ async def test_pgm_api_none_timeout_and_timeout_message(divida_module, monkeypat
     assert result["erro"] is True
     assert "temporariamente indisponível" in result["motivos"]
 
-    async def fake_timeout_string(url, method, request_kwargs):
+    async def fake_timeout_string(url, method, request_kwargs, **_kwargs):
         raise Exception("request timeout while calling api")
 
     monkeypatch.setattr(divida_module, "internal_request", fake_timeout_string)
@@ -140,7 +142,7 @@ async def test_pgm_api_loga_erro_sem_o_numero_do_processo(divida_module, monkeyp
         ),
     )
 
-    async def fake_erro(url, method, request_kwargs):
+    async def fake_erro(url, method, request_kwargs, **_kwargs):
         if url.endswith("/security/token"):
             return {"access_token": "token-123"}
         return {"success": False, "data": [{"key": "efs", "value": mensagem}]}
@@ -172,7 +174,7 @@ async def test_pgm_api_erro_sem_mensagem_continua_levantando(
 ):
     """O log novo mantém o acesso de antes: erro sem mensagem não vira sucesso."""
 
-    async def fake_erro_vazio(url, method, request_kwargs):
+    async def fake_erro_vazio(url, method, request_kwargs, **_kwargs):
         if url.endswith("/security/token"):
             return {"access_token": "token-123"}
         return {"success": False, "data": []}
@@ -641,7 +643,7 @@ def _resumos_pgm(registros):
 
 
 def _token_falso(resposta):
-    async def fake_internal_request(url, method, request_kwargs):
+    async def fake_internal_request(url, method, request_kwargs, **_kwargs):
         if url.endswith("/security/token"):
             return {"access_token": "token-123"}
         return resposta
@@ -947,3 +949,130 @@ async def test_excecao_no_decorator_nao_loga_os_identificadores(
     assert falha["error_type"] == "RuntimeError"
     assert falha["parametros"] == {"campos": CAMPOS_EMISSAO}
     _assert_sem_identificador(logs_pgm)
+
+
+# --- Orçamento de tempo da PGM (CHATR-505) ----------------------------------
+
+
+class _Relogio:
+    """`time.monotonic` controlado: cada chamada a `internal_request` avança."""
+
+    def __init__(self):
+        self.agora = 1000.0
+
+    def monotonic(self):
+        return self.agora
+
+
+def _com_relogio(divida_module, monkeypatch):
+    relogio = _Relogio()
+    monkeypatch.setattr(
+        divida_module, "time", types.SimpleNamespace(monotonic=relogio.monotonic)
+    )
+    return relogio
+
+
+def _captura_erros(divida_module, monkeypatch):
+    erros = []
+    monkeypatch.setattr(
+        divida_module,
+        "logger",
+        types.SimpleNamespace(info=lambda *a, **k: None, error=erros.append),
+    )
+    return erros
+
+
+@pytest.mark.asyncio
+async def test_token_tem_teto_proprio_e_a_consulta_recebe_o_que_sobra(
+    divida_module, monkeypatch
+):
+    relogio = _com_relogio(divida_module, monkeypatch)
+    prazos = {}
+
+    async def fake(url, method, request_kwargs, timeout):
+        fase = "token" if url.endswith("/security/token") else "consulta"
+        prazos[fase] = timeout
+        if fase == "token":
+            relogio.agora += 12.0  # o token demorou 12s
+            return {"access_token": "token-123"}
+        return {"success": True, "data": {"ok": True}}
+
+    monkeypatch.setattr(divida_module, "internal_request", fake)
+
+    assert await divida_module.pgm_api(endpoint="v2/teste", consumidor="x") == {
+        "ok": True
+    }
+    assert prazos["token"].read == 15.0
+    assert prazos["token"].connect == 5.0
+    assert prazos["consulta"].read == pytest.approx(38.0)  # 50 - 12
+
+
+@pytest.mark.asyncio
+async def test_orcamento_esgotado_no_token_nao_chama_a_consulta(
+    divida_module, monkeypatch
+):
+    relogio = _com_relogio(divida_module, monkeypatch)
+    erros = _captura_erros(divida_module, monkeypatch)
+    chamadas = []
+
+    async def fake(url, method, request_kwargs, timeout):
+        chamadas.append(url)
+        relogio.agora += 51.0
+        return {"access_token": "token-123"}
+
+    monkeypatch.setattr(divida_module, "internal_request", fake)
+
+    result = await divida_module.pgm_api(endpoint="v2/teste", consumidor="x")
+
+    assert result["erro"] is True
+    assert "temporariamente indisponível" in result["motivos"]
+    assert len(chamadas) == 1
+    [log] = erros
+    assert log["event"] == "pgm_api_timeout_error"
+    assert log["fase"] == "consulta"
+    assert log["duracao_s"] == 51.0
+
+
+@pytest.mark.asyncio
+async def test_timeout_do_httpx_vira_falha_tratada_com_a_fase(
+    divida_module, monkeypatch
+):
+    """Antes, `str(httpx.ReadTimeout(""))` não tinha "timeout" e a exceção
+    subia crua; agora é falha tratada, com a fase no log."""
+    erros = _captura_erros(divida_module, monkeypatch)
+
+    async def fake(url, method, request_kwargs, timeout):
+        raise divida_module.httpx.ReadTimeout("")
+
+    monkeypatch.setattr(divida_module, "internal_request", fake)
+
+    result = await divida_module.pgm_api(endpoint="v2/teste", consumidor="x")
+
+    assert result["erro"] is True
+    assert erros[0]["fase"] == "token"
+    assert erros[0]["error_type"] == "ReadTimeout"
+
+
+@pytest.mark.asyncio
+async def test_rede_de_seguranca_corta_resposta_que_passa_do_orcamento(
+    divida_module, monkeypatch
+):
+    """O prazo do httpx vale por leitura de socket; o `asyncio.timeout` com
+    folga garante o teto mesmo com uma resposta a conta-gotas."""
+    import asyncio
+
+    monkeypatch.setattr(divida_module.env, "PGM_TOTAL_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(divida_module, "_PGM_FOLGA_S", 0.05)
+    erros = _captura_erros(divida_module, monkeypatch)
+
+    async def fake(url, method, request_kwargs, timeout):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(divida_module, "internal_request", fake)
+
+    inicio = asyncio.get_running_loop().time()
+    result = await divida_module.pgm_api(endpoint="v2/teste", consumidor="x")
+
+    assert asyncio.get_running_loop().time() - inicio < 1.0
+    assert result["erro"] is True
+    assert erros[0]["fase"] == "token"

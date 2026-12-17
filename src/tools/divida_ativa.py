@@ -5,12 +5,20 @@ import asyncio
 from functools import wraps
 from typing import Dict, Any, List, Optional
 
+import httpx
+from opentelemetry import trace
+
 
 from src.tools.utils import internal_request
 from src.tools.valores_pagamento import valor_brl_para_numero, valor_da_guia
 from src.utils.log import logger
 from src.utils.error_interceptor import interceptor
 from src.config import env
+
+# Prazo de conexão ao relay dentro do orçamento da PGM (CHATR-505), e a folga da
+# rede de segurança do `asyncio.timeout` sobre o orçamento.
+_PGM_CONNECT_TIMEOUT_S = 5.0
+_PGM_FOLGA_S = 2.0
 
 
 _NUMEROS = re.compile(r"\d+")
@@ -223,36 +231,55 @@ async def pgm_api(
     """
     if data is None:
         data = {}
+    # Orçamento de tempo de token + chamada de negócio (CHATR-505). Cada fase
+    # recebe como prazo do httpx o que sobra do orçamento, e o estouro sai como
+    # `httpx.TimeoutException`, reportado uma vez pelo cliente HTTP. O
+    # `asyncio.timeout` com folga é só a rede de segurança para uma resposta
+    # que chegue a conta-gotas (o prazo do httpx vale por leitura de socket).
+    inicio = time.monotonic()
+    fase = "token"
+
+    def prazo_restante(teto: float = env.PGM_TOTAL_BUDGET_SECONDS) -> httpx.Timeout:
+        restante = env.PGM_TOTAL_BUDGET_SECONDS - (time.monotonic() - inicio)
+        segundos = min(teto, restante)
+        if segundos <= 0:
+            raise TimeoutError("orçamento de tempo da PGM esgotado")
+        return httpx.Timeout(segundos, connect=min(_PGM_CONNECT_TIMEOUT_S, segundos))
+
     try:
-        auth_response = await internal_request(
-            url=f"{env.CHATBOT_PGM_API_URL}/security/token",
-            method="POST",
-            request_kwargs={
-                "verify": False,
-                "headers": {},
-                "data": {
-                    "grant_type": "password",
-                    "Consumidor": consumidor,
-                    "ChaveAcesso": env.CHATBOT_PGM_ACCESS_KEY,
+        async with asyncio.timeout(env.PGM_TOTAL_BUDGET_SECONDS + _PGM_FOLGA_S):
+            auth_response = await internal_request(
+                url=f"{env.CHATBOT_PGM_API_URL}/security/token",
+                method="POST",
+                request_kwargs={
+                    "verify": False,
+                    "headers": {},
+                    "data": {
+                        "grant_type": "password",
+                        "Consumidor": consumidor,
+                        "ChaveAcesso": env.CHATBOT_PGM_ACCESS_KEY,
+                    },
                 },
-            },
-        )
+                timeout=prazo_restante(env.PGM_TOKEN_TIMEOUT_SECONDS),
+            )
 
-        if "access_token" not in auth_response:
-            raise Exception("Failed to get PGM access token")
+            if "access_token" not in auth_response:
+                raise Exception("Failed to get PGM access token")
 
-        token = f"Bearer {auth_response['access_token']}"
-        logger.info("Token de autenticação obtido com sucesso")
+            token = f"Bearer {auth_response['access_token']}"
+            logger.info("Token de autenticação obtido com sucesso")
 
-        response = await internal_request(
-            url=f"{env.CHATBOT_PGM_API_URL}/{endpoint}",
-            method="POST",
-            request_kwargs={
-                "verify": False,
-                "headers": {"Authorization": token},
-                "data": data,
-            },
-        )
+            fase = "consulta"
+            response = await internal_request(
+                url=f"{env.CHATBOT_PGM_API_URL}/{endpoint}",
+                method="POST",
+                request_kwargs={
+                    "verify": False,
+                    "headers": {"Authorization": token},
+                    "data": data,
+                },
+                timeout=prazo_restante(),
+            )
 
         resumo: Dict[str, Any] = {
             "event": "pgm_api_resposta",
@@ -303,16 +330,22 @@ async def pgm_api(
 
         return {"erro": True, "motivos": motivos}
 
-    except (asyncio.TimeoutError, TimeoutError) as e:
+    except (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException) as e:
+        duracao_s = round(time.monotonic() - inicio, 1)
         logger.error(
             {
                 "event": "pgm_api_timeout_error",
                 "endpoint": endpoint,
                 "consumidor": consumidor,
+                "fase": fase,
+                "duracao_s": duracao_s,
                 "error": "Timeout ao conectar com o sistema de dívida ativa",
                 "error_type": type(e).__name__,
             }
         )
+        span = trace.get_current_span()
+        span.set_attribute("pgm.timeout.fase", fase)
+        span.set_attribute("pgm.timeout.duracao_s", duracao_s)
         return {
             "erro": True,
             "motivos": "O sistema de dívida ativa está temporariamente indisponível. Por favor, tente novamente em alguns instantes.",

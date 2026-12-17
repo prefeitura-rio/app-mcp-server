@@ -1,4 +1,6 @@
 import json
+
+import httpx
 from typing import Any, Dict
 
 from src.config import env
@@ -92,6 +94,7 @@ async def internal_request(
     url: str,
     method: str = "GET",
     request_kwargs: dict | None = None,
+    timeout: float | httpx.Timeout = 600.0,
 ) -> dict | None:
     """
     Uses chatbot-integrations for making requests through the internal network.
@@ -100,6 +103,10 @@ async def internal_request(
         url (str): The URL to be requested.
         method (str, optional): The HTTP method. Defaults to "GET".
         request_kwargs (dict, optional): The request kwargs. Defaults to None.
+        timeout: Prazo da chamada ao relay. O default (600s) é o de sempre;
+            quem precisa responder dentro de um orçamento passa o seu
+            (CHATR-505). O estouro sai como `httpx.TimeoutException`, já
+            reportado pelo `InterceptedHTTPClient`.
 
     Returns:
         dict: The response JSON.
@@ -121,7 +128,7 @@ async def internal_request(
 
     async with InterceptedHTTPClient(
         source={"source": "mcp", "tool": "internal_request"},
-        timeout=600.0,
+        timeout=timeout,
     ) as client:
         response = await client.post(integrations_url, headers=headers, content=payload)
         text = response.text
