@@ -2,6 +2,8 @@
 Core components do framework multi-step service.
 """
 
+from functools import lru_cache
+
 from src.tools.multi_step_service.core.base_workflow import BaseWorkflow, handle_errors
 from src.tools.multi_step_service.core.step_navigator import StepNavigator
 from src.tools.multi_step_service.core.models import (
@@ -51,8 +53,14 @@ DESCRIPTION = """
     """
 
 
+@lru_cache(maxsize=1)
 def _get_workflow_descriptions():
-    """Generate workflow descriptions for the tool docstring"""
+    """Generate workflow descriptions for the tool docstring.
+
+    Memoizada: a lista de workflows é fixa com o processo de pé, e `Orchestrator()`
+    não precisa ser instanciado de novo a cada leitura de `tools_description`.
+    Nos testes, `_get_workflow_descriptions.cache_clear()` descarta o resultado.
+    """
     orchestrator = Orchestrator()
     workflow_dict = orchestrator.list_workflows()
 
@@ -68,9 +76,6 @@ def _get_workflow_descriptions():
     return DESCRIPTION.replace("__replace__available_services__", description_replacer)
 
 
-_tools_description_cache = None
-
-
 def __getattr__(name: str):
     """`tools_description` é resolvida sob demanda (PEP 562).
 
@@ -82,10 +87,7 @@ def __getattr__(name: str):
     aquecia o grafo pela ponta de `core`.
     """
     if name == "tools_description":
-        global _tools_description_cache
-        if _tools_description_cache is None:
-            _tools_description_cache = _get_workflow_descriptions()
-        return _tools_description_cache
+        return _get_workflow_descriptions()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

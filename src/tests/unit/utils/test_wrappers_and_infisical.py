@@ -86,7 +86,7 @@ class FakeAsyncClientContext:
 @pytest.fixture
 def infisical_module(monkeypatch):
     module = load_module("test_infisical_module", "src/utils/infisical.py")
-    monkeypatch.setattr(module, "_env_cache", {})
+    module._read_dotenv.cache_clear()
     return module
 
 
@@ -119,6 +119,33 @@ def test_load_dotenv_parses_values_and_uses_cache(
 
     assert parsed == {"FOO": "bar", "BAR": "baz qux", "SPACED": " value "}
     assert second is parsed
+
+
+def test_load_dotenv_cache_clear_forca_nova_leitura(
+    tmp_path, monkeypatch, infisical_module
+):
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text("FOO=um", encoding="utf-8")
+
+    assert infisical_module._load_dotenv() == {"FOO": "um"}
+
+    env_file.write_text("FOO=dois", encoding="utf-8")
+    assert infisical_module._load_dotenv() == {"FOO": "um"}, "leitura memoizada"
+
+    infisical_module._read_dotenv.cache_clear()
+    assert infisical_module._load_dotenv() == {"FOO": "dois"}
+
+
+def test_load_dotenv_sem_arquivo_nao_e_memoizado(
+    tmp_path, monkeypatch, infisical_module
+):
+    monkeypatch.chdir(tmp_path)
+
+    assert infisical_module._load_dotenv() == {}
+
+    (tmp_path / ".env").write_text("FOO=bar", encoding="utf-8")
+    assert infisical_module._load_dotenv() == {"FOO": "bar"}
 
 
 def test_getenv_or_action_respects_env_precedence(monkeypatch, infisical_module):

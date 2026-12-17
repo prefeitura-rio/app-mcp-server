@@ -1,28 +1,31 @@
 # -*- coding: utf-8 -*-
+from functools import lru_cache
 from os import getenv
 from typing import List, Dict
 from pathlib import Path
 from loguru import logger
 
 
-_env_cache: Dict[str, str] = {}
-
-
 def _load_dotenv() -> Dict[str, str]:
     """Carrega variáveis do arquivo .env na raiz do projeto.
+
+    Só o parse de um `.env` encontrado é memoizado (`_read_dotenv`): sem o
+    arquivo, devolve `{}` a cada chamada, e um `.env` que apareça depois ainda
+    é visto.
 
     Returns:
         Dict[str, str]: Dicionário com as variáveis do arquivo .env
     """
-    global _env_cache
-
-    if _env_cache:
-        return _env_cache
-
-    env_path = Path(".env")
-    if not env_path.exists():
+    if not Path(".env").exists():
         return {}
 
+    return _read_dotenv()
+
+
+@lru_cache(maxsize=1)
+def _read_dotenv() -> Dict[str, str]:
+    """Faz o parse do `.env`, memoizado (nos testes, `.cache_clear()`)."""
+    env_path = Path(".env")
     env_vars = {}
     with open(env_path, "r") as f:
         for line in f:
@@ -43,7 +46,6 @@ def _load_dotenv() -> Dict[str, str]:
 
                 env_vars[key] = value
 
-    _env_cache = env_vars
     return env_vars
 
 
