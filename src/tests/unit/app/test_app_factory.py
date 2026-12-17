@@ -265,13 +265,183 @@ def test_execucao_local_sobe_com_o_sdk_que_nao_tem_middleware(
     importar_app_com_ambiente,
 ):
     """`mcp.server.fastmcp.FastMCP` não aceita `middleware=`: passá-lo derrubaria
-    o import. Localmente o contexto de request simplesmente não é populado."""
+    o import. Localmente o contexto de request vem de um wrapper por tool
+    (CHATR-498), coberto nos testes abaixo."""
     app_module = importar_app_com_ambiente(IS_LOCAL="true", EXCLUDED_TOOLS="")
 
     mcp = app_module.create_app()
 
     assert type(mcp).__module__.startswith("mcp.server.fastmcp")
     assert not hasattr(mcp, "middleware")
+
+
+# ---------------------------------------------------------------------------
+# Contexto de request em IS_LOCAL (CHATR-498)
+#
+# O `FastMCP` do SDK local não tem middleware; `conditional_mcp_tool` embrulha
+# cada tool em `com_contexto_de_request` só quando `IS_LOCAL`. O CI roda com
+# `IS_LOCAL=false`, então estes testes forçam `IS_LOCAL=true` com o SDK local.
+#
+# O `request_context` é pedido ao `importlib` DEPOIS de `importar_app_com_ambiente`:
+# a fixture purga `src.*` e reimporta, e só o módulo recarregado junto com o
+# `src.app` tem os mesmos `ContextVar`s que o wrapper publica.
+# ---------------------------------------------------------------------------
+
+
+def _request_context():
+    return importlib.import_module("src.middleware.request_context")
+
+
+@pytest.mark.asyncio
+async def test_execucao_local_tool_sincrona_enxerga_o_contexto_e_o_devolve(
+    importar_app_com_ambiente, monkeypatch
+):
+    """`time_current` é síncrona e não tem `user_id`: vê `unknown` e um `request_id`."""
+    app_module = importar_app_com_ambiente(IS_LOCAL="true", EXCLUDED_TOOLS="")
+    contexto = _request_context()
+    visto = {}
+
+    def _hora_observando_o_contexto():
+        visto["user_id"] = contexto.get_user_id()
+        visto["request_id"] = contexto.get_request_id()
+        return "12:00:00"
+
+    monkeypatch.setattr(app_module, "get_current_time", _hora_observando_o_contexto)
+    mcp = app_module.create_app()
+
+    await mcp.call_tool("time_current", {})
+
+    assert visto["user_id"] == "unknown"
+    assert len(visto["request_id"]) == 32
+    # A chamada rodou nesta mesma task: se o wrapper não resetasse, sobraria aqui.
+    assert contexto.get_user_id() == "unknown"
+    assert contexto.get_request_id() is None
+
+
+@pytest.mark.asyncio
+async def test_execucao_local_tool_assincrona_enxerga_o_user_id_e_o_devolve(
+    importar_app_com_ambiente, monkeypatch
+):
+    app_module = importar_app_com_ambiente(IS_LOCAL="true", EXCLUDED_TOOLS="")
+    contexto = _request_context()
+    visto = {}
+
+    async def _memorias_observando_o_contexto(user_id, memory_name=None):
+        visto["argumento"] = user_id
+        visto["user_id"] = contexto.get_user_id()
+        visto["request_id"] = contexto.get_request_id()
+        return {"memory_name": memory_name}
+
+    monkeypatch.setattr(app_module, "get_memories", _memorias_observando_o_contexto)
+    mcp = app_module.create_app()
+
+    await mcp.call_tool("get_user_memory", {"user_id": "usuario-sintetico-001"})
+
+    assert visto["user_id"] == "usuario-sintetico-001" == visto["argumento"]
+    assert len(visto["request_id"]) == 32
+    assert contexto.get_user_id() == "unknown"
+    assert contexto.get_request_id() is None
+
+
+@pytest.mark.asyncio
+async def test_execucao_local_chamadas_concorrentes_nao_misturam_o_contexto(
+    importar_app_com_ambiente, monkeypatch
+):
+    app_module = importar_app_com_ambiente(IS_LOCAL="true", EXCLUDED_TOOLS="")
+    contexto = _request_context()
+    ambas_dentro = asyncio.Event()
+    vistos = {}
+
+    async def _memorias(user_id, memory_name=None):
+        vistos[user_id] = None
+        if len(vistos) == 2:
+            ambas_dentro.set()
+        # Só segue com as duas em voo: contexto compartilhado seria sobrescrito.
+        await asyncio.wait_for(ambas_dentro.wait(), timeout=5)
+        await asyncio.sleep(0)
+        vistos[user_id] = (contexto.get_user_id(), contexto.get_request_id())
+        return {}
+
+    monkeypatch.setattr(app_module, "get_memories", _memorias)
+    mcp = app_module.create_app()
+
+    await asyncio.gather(
+        mcp.call_tool("get_user_memory", {"user_id": "usuario-a"}),
+        mcp.call_tool("get_user_memory", {"user_id": "usuario-b"}),
+    )
+
+    assert vistos["usuario-a"][0] == "usuario-a"
+    assert vistos["usuario-b"][0] == "usuario-b"
+    assert vistos["usuario-a"][1] != vistos["usuario-b"][1]
+    assert contexto.get_user_id() == "unknown"
+
+
+def test_execucao_local_embrulha_so_as_tools_registradas(
+    importar_app_com_ambiente, monkeypatch
+):
+    """Todas as tools registradas passam pelo wrapper; a excluída não é nem tocada."""
+    app_module = importar_app_com_ambiente(
+        IS_LOCAL="true", EXCLUDED_TOOLS="rock_in_rio_lineup"
+    )
+    embrulhadas = []
+    original = app_module.com_contexto_de_request
+
+    def _espiao(func):
+        embrulhadas.append(func.__name__)
+        return original(func)
+
+    monkeypatch.setattr(app_module, "com_contexto_de_request", _espiao)
+    app_module.create_app()
+
+    assert set(embrulhadas) == TOOL_CATALOG - {"rock_in_rio_lineup"}
+    assert len(embrulhadas) == len(set(embrulhadas))
+
+
+def test_producao_nao_embrulha_nenhuma_tool(importar_app_com_ambiente, monkeypatch):
+    """Com o `fastmcp` do pacote o middleware faz o trabalho: o wrapper não entra."""
+    app_module = importar_app_com_ambiente(IS_LOCAL="false", EXCLUDED_TOOLS="")
+    chamadas = []
+    monkeypatch.setattr(
+        app_module, "com_contexto_de_request", lambda func: chamadas.append(func)
+    )
+
+    mcp = app_module.create_app()
+
+    assert chamadas == []
+    assert _nomes_dos_middlewares(mcp) == ["RequestContextMiddleware"]
+    for nome in _expected_tools():
+        assert not hasattr(_registered_tool(mcp, nome).fn, "__wrapped__"), nome
+
+
+def test_execucao_local_nao_muda_o_tools_list_com_o_wrapper(
+    importar_app_com_ambiente, monkeypatch
+):
+    """O schema que o cliente (e o Agentforce) lê tem de ser o mesmo, com ou sem wrapper.
+
+    Compara o `tools/list` inteiro (nome, description, inputSchema, outputSchema
+    e o resto) de `create_app()` em `IS_LOCAL=true` com o wrapper e com ele
+    trocado pela identidade.
+    """
+    app_module = importar_app_com_ambiente(IS_LOCAL="true", EXCLUDED_TOOLS="")
+
+    def _tools_list(mcp):
+        listadas = asyncio.run(mcp.list_tools())
+        return {t.name: t.model_dump(mode="json") for t in listadas}
+
+    com_wrapper_mcp = app_module.create_app()
+    com_wrapper = _tools_list(com_wrapper_mcp)
+    monkeypatch.setattr(app_module, "com_contexto_de_request", lambda func: func)
+    sem_wrapper_mcp = app_module.create_app()
+    sem_wrapper = _tools_list(sem_wrapper_mcp)
+
+    assert set(com_wrapper) == _expected_tools()
+    # Guarda contra o teste vazio: de fato um lado tem wrapper e o outro não.
+    for nome in com_wrapper:
+        assert hasattr(_registered_tool(com_wrapper_mcp, nome).fn, "__wrapped__")
+        assert not hasattr(_registered_tool(sem_wrapper_mcp, nome).fn, "__wrapped__")
+    assert com_wrapper == sem_wrapper
+    # E o description segue sendo a docstring inteira da função original.
+    assert "Args:" in com_wrapper["get_user_memory"]["description"]
 
 
 async def _laco_parado():

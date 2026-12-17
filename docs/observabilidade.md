@@ -93,7 +93,10 @@ publica, e não mais de uma extração própria dos argumentos da tool. Esse
 middleware é **incondicional** (sempre anexado, com ou sem OTel) e fica à frente
 do de tracing na lista de `mcp_middleware`, para o span já nascer vendo o
 contexto. Sem ele o atributo seria `unknown`. Em `IS_LOCAL` o SDK
-`mcp.server.fastmcp` não tem middleware e o contexto não é populado.
+`mcp.server.fastmcp` não tem middleware; o contexto é populado por um wrapper
+em cada tool (`com_contexto_de_request`, CHATR-498), com `request_id` gerado
+por chamada, já que o SDK local não expõe o id JSON-RPC. O span de tracing não
+existe em `IS_LOCAL`.
 
 | Span | Atributos |
 |---|---|
