@@ -22,7 +22,8 @@ valida a mesma variável antes da aplicação subir.
 from __future__ import annotations
 
 import json
-from typing import Any, List, Literal, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, List, Literal, Mapping, Optional, Tuple
 
 from pydantic import (
     BaseModel,
@@ -239,26 +240,30 @@ def parse_search_config(raw: Optional[str]) -> Tuple[GeminiSearchConfig, str]:
 
 
 # Mensagens do pydantic traduzidas para quem edita a variável no Infisical.
-_MENSAGENS = {
-    "json_invalid": lambda ctx: f"JSON inválido ({ctx.get('error')})",
-    "tuple_type": lambda _ctx: "precisa ser uma lista JSON, com um objeto por modelo",
-    "model_type": lambda _ctx: "cada modelo precisa ser um objeto JSON",
-    "missing": lambda _ctx: "campo obrigatório ausente",
-    "extra_forbidden": lambda _ctx: "campo desconhecido",
-    "string_too_short": lambda _ctx: "não pode ser vazio",
-    "greater_than_equal": lambda ctx: f"precisa ser ≥ {ctx.get('ge')}",
-    "less_than_equal": lambda ctx: f"precisa ser ≤ {ctx.get('le')}",
-    "int_parsing": lambda _ctx: "precisa ser um número inteiro",
-    "int_type": lambda _ctx: "precisa ser um número inteiro",
-    "int_from_float": lambda _ctx: "precisa ser um número inteiro",
-    "float_parsing": lambda _ctx: "precisa ser um número",
-    "float_type": lambda _ctx: "precisa ser um número",
-    "string_type": lambda _ctx: "precisa ser um texto",
-    "literal_error": lambda ctx: (
-        f"precisa ser um de: {str(ctx.get('expected')).replace(' or ', ', ')}"
-    ),
-    "value_error": lambda ctx: str(ctx.get("error")),
-}
+_MENSAGENS: Mapping[str, Callable[[Mapping[str, Any]], str]] = MappingProxyType(
+    {
+        "json_invalid": lambda ctx: f"JSON inválido ({ctx.get('error')})",
+        "tuple_type": lambda _ctx: (
+            "precisa ser uma lista JSON, com um objeto por modelo"
+        ),
+        "model_type": lambda _ctx: "cada modelo precisa ser um objeto JSON",
+        "missing": lambda _ctx: "campo obrigatório ausente",
+        "extra_forbidden": lambda _ctx: "campo desconhecido",
+        "string_too_short": lambda _ctx: "não pode ser vazio",
+        "greater_than_equal": lambda ctx: f"precisa ser ≥ {ctx.get('ge')}",
+        "less_than_equal": lambda ctx: f"precisa ser ≤ {ctx.get('le')}",
+        "int_parsing": lambda _ctx: "precisa ser um número inteiro",
+        "int_type": lambda _ctx: "precisa ser um número inteiro",
+        "int_from_float": lambda _ctx: "precisa ser um número inteiro",
+        "float_parsing": lambda _ctx: "precisa ser um número",
+        "float_type": lambda _ctx: "precisa ser um número",
+        "string_type": lambda _ctx: "precisa ser um texto",
+        "literal_error": lambda ctx: (
+            f"precisa ser um de: {str(ctx.get('expected')).replace(' or ', ', ')}"
+        ),
+        "value_error": lambda ctx: str(ctx.get("error")),
+    }
+)
 
 
 def _formatar_erros(exc: ValidationError, raw: str) -> List[str]:

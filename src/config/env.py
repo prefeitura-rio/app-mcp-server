@@ -199,14 +199,14 @@ KEYCLOAK_ISSUER = getenv_or_action("KEYCLOAK_ISSUER", action="ignore")
 # Lista de client_ids (azp) autorizados a autenticar via JWT do Keycloak,
 # espelhando TRUSTED_SERVICE_CLIENTS do app-rmi. CSV separado por vírgula
 # (ex: "salesforce-mcp-client"). Vazia = qualquer client válido do realm.
-KEYCLOAK_TRUSTED_CLIENTS = list(
-    set(
-        client_id.strip()
-        for client_id in getenv_or_action(
-            "KEYCLOAK_TRUSTED_CLIENTS", default="", action="ignore"
-        ).split(",")
-        if client_id.strip()
-    )
+# `frozenset`: é a allowlist de `azp` (controle de acesso) e ninguém a altera
+# depois do import (CHATR-153).
+KEYCLOAK_TRUSTED_CLIENTS: frozenset[str] = frozenset(
+    client_id.strip()
+    for client_id in getenv_or_action(
+        "KEYCLOAK_TRUSTED_CLIENTS", default="", action="ignore"
+    ).split(",")
+    if client_id.strip()
 )
 
 # `LINK_BLACKLIST` deixou de ser lida (CHATR-314): a blacklist de domínios das
@@ -221,14 +221,12 @@ EQUIPMENTS_VALID_THEMES = getenv_or_action(
 
 # Configuração para excluir ferramentas do servidor MCP
 # Lista de nomes de ferramentas separados por vírgula (ex: "calculator_add,google_search")
-EXCLUDED_TOOLS = list(
-    set(
-        tool.strip()
-        for tool in getenv_or_action(
-            "EXCLUDED_TOOLS", default="", action="ignore"
-        ).split(",")
-        if tool.strip()
+EXCLUDED_TOOLS: frozenset[str] = frozenset(
+    tool.strip()
+    for tool in getenv_or_action("EXCLUDED_TOOLS", default="", action="ignore").split(
+        ","
     )
+    if tool.strip()
 )
 
 # PGM API Configuration

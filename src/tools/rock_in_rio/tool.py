@@ -22,7 +22,8 @@ montada aqui a partir de `contexto` — nunca do termo que o cidadão escreveu.
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
-from typing import Annotated, Any, Dict, List, Optional
+from types import MappingProxyType
+from typing import Annotated, Any, Dict, List, Mapping, Optional
 
 from opentelemetry import trace
 from pydantic import Field
@@ -42,10 +43,14 @@ LOCAL_DO_EVENTO = (
     "Cidade do Rock — Parque Olímpico do Rio, Barra da Tijuca, Rio de Janeiro"
 )
 
-APP_OFICIAL = {
-    "android": "https://play.google.com/store/apps/details?id=br.com.rockinrio.app",
-    "ios": "https://apps.apple.com/br/app/rock-in-rio/id1478184797",
-}
+# Congelada (CHATR-153): `MappingProxyType` não é serializável por `json.dumps`
+# nem pelo retorno da tool, então a resposta entrega `dict(APP_OFICIAL)`.
+APP_OFICIAL: Mapping[str, str] = MappingProxyType(
+    {
+        "android": "https://play.google.com/store/apps/details?id=br.com.rockinrio.app",
+        "ios": "https://apps.apple.com/br/app/rock-in-rio/id1478184797",
+    }
+)
 
 # Tool que responde os assuntos de apoio ao festival (transporte, alimentação,
 # emergência). Não é publicada por este servidor: o modelo a alcança pelo
@@ -84,13 +89,15 @@ CONTEXTOS_CLASSIFICAVEIS = ("hora", "data", "banda", "palco")
 # Frases genéricas, uma por contexto. É esta tabela que fecha a porta da
 # injeção: nenhuma delas carrega nome próprio, e o modelo recebe a frase pronta
 # em vez de um espaço para preencher com o que o cidadão escreveu.
-FRASE_POR_CONTEXTO: Dict[str, str] = {
-    "hora": "os horários dos shows",
-    "data": "a programação por dia",
-    "banda": "a programação das atrações",
-    "palco": "a programação dos palcos",
-    CONTEXTO_PADRAO: "a programação",
-}
+FRASE_POR_CONTEXTO: Mapping[str, str] = MappingProxyType(
+    {
+        "hora": "os horários dos shows",
+        "data": "a programação por dia",
+        "banda": "a programação das atrações",
+        "palco": "a programação dos palcos",
+        CONTEXTO_PADRAO: "a programação",
+    }
+)
 
 # `str` e não `Literal`, com o conjunto fechado publicado à mão no schema: o
 # modelo vê exatamente a mesma taxonomia, mas um valor fora dela é normalizado
@@ -379,7 +386,7 @@ def _resposta_indisponivel(motivo: str, contexto: str) -> Dict[str, Any]:
             FRASE_POR_CONTEXTO[contexto]
         ),
         "evento": {"nome": NOME_DO_EVENTO, "local": LOCAL_DO_EVENTO},
-        "app_oficial": APP_OFICIAL,
+        "app_oficial": dict(APP_OFICIAL),
         "payload_schema": _payload_schema_dos_assuntos(),
     }
 
@@ -441,7 +448,7 @@ async def get_rock_in_rio_lineup(contexto: Optional[str] = None) -> Dict[str, An
             "aviso": _AVISO_SEM_HORARIOS,
             "onde_consultar": "Aplicativo oficial do Rock in Rio",
         },
-        "app_oficial": APP_OFICIAL,
+        "app_oficial": dict(APP_OFICIAL),
         "total_de_atracoes": len(shows),
         "shows": shows,
         # Mesma grade de `shows`, já montada para a conversa. `shows` continua
