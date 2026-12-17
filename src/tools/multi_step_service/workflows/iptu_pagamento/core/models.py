@@ -56,21 +56,60 @@ class InscricaoImobiliariaPayload(BaseModel):
         return clean_inscricao
 
 
+ANO_EXERCICIO_MIN = 2000
+ANO_EXERCICIO_MAX = 2100
+
+# Orientações ao agente (CHATR-494): o `validar_payload` devolve o texto do
+# `ValueError` como está, então nenhuma delas repete o valor digitado.
+MENSAGEM_UM_ANO_POR_VEZ = (
+    "Informe um ano de exercício por vez: a consulta do IPTU é feita para um único ano."
+)
+MENSAGEM_ANO_INVALIDO = (
+    f"Ano de exercício inválido: informe um único ano com quatro dígitos, entre "
+    f"{ANO_EXERCICIO_MIN} e {ANO_EXERCICIO_MAX} (ex: 2025)."
+)
+
+
 class EscolhaAnoPayload(BaseModel):
     """Payload para escolha do ano de exercício."""
 
     ano_exercicio: Union[int, str] = Field(
-        ..., description="Ano de exercício para consulta do IPTU"
+        ...,
+        description="Um único ano de exercício para consulta do IPTU (ex: 2025)",
     )
 
     @field_validator("ano_exercicio", mode="before")
     @classmethod
-    def validate_ano_exercicio(cls, v: Union[int, str]) -> int:
-        """Valida o ano de exercício."""
-        ano_clean = int(v) if isinstance(v, str) else v
-        if ano_clean < 2000 or ano_clean > 2100:
-            raise ValueError("Ano de exercício inválido")
-        return ano_clean
+    def validate_ano_exercicio(cls, v: Any) -> int:
+        """Aceita um ano (inteiro ou texto só com dígitos) e recusa vários.
+
+        Vários anos numa lista ou num texto ("2021,2022") viram orientação ao
+        agente em vez de `TypeError`/`ValueError` do `int()` (CHATR-494). Lista
+        com um ano só vale como esse ano.
+        """
+        if isinstance(v, (list, tuple, set)):
+            if len(v) > 1:
+                raise ValueError(MENSAGEM_UM_ANO_POR_VEZ)
+            if not v:
+                raise ValueError(MENSAGEM_ANO_INVALIDO)
+            (v,) = v
+
+        if isinstance(v, str):
+            if len(re.findall(r"\d+", v)) > 1:
+                raise ValueError(MENSAGEM_UM_ANO_POR_VEZ)
+            texto = v.strip()
+            if not texto.isdecimal() or not texto.isascii():
+                raise ValueError(MENSAGEM_ANO_INVALIDO)
+            v = int(texto)
+        elif isinstance(v, float) and v.is_integer():
+            v = int(v)
+
+        # bool é subclasse de int: `True` não é ano.
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(MENSAGEM_ANO_INVALIDO)
+        if not ANO_EXERCICIO_MIN <= v <= ANO_EXERCICIO_MAX:
+            raise ValueError(MENSAGEM_ANO_INVALIDO)
+        return v
 
 
 class ProximaConsultaIPTUPayload(BaseModel):

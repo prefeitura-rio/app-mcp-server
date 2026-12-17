@@ -8,7 +8,9 @@ recusa como ERROR com traceback. Agora o payload do cidadão é validado por
 Invariantes:
 - o agente recebe uma orientação curta, sem o valor digitado nem texto do pydantic;
 - o log da recusa é WARNING, sem traceback e sem o valor;
-- `ValidationError` fora de `validar_payload` (dado de API) continua ERROR.
+- `ValidationError` fora de `validar_payload` (dado de API) continua ERROR;
+- o ano aceita um único ano; vários anos (lista ou texto) pedem um por vez, sem
+  `TypeError` nem o texto do `int()`.
 
 Dados sintéticos.
 """
@@ -25,6 +27,9 @@ from src.tools.multi_step_service.core.base_workflow import (
 from src.tools.multi_step_service.core.models import ServiceState
 from src.tools.multi_step_service.workflows.iptu_pagamento import iptu_workflow
 from src.tools.multi_step_service.workflows.iptu_pagamento.core.models import (
+    MENSAGEM_ANO_INVALIDO,
+    MENSAGEM_UM_ANO_POR_VEZ,
+    EscolhaAnoPayload,
     InscricaoImobiliariaPayload,
 )
 
@@ -141,3 +146,57 @@ async def test_validation_error_de_dado_de_api_continua_erro(registros):
     assert state.status == "error"
     assert any(nivel == "ERROR" for nivel, _, _ in registros)
     assert not any(nivel == "WARNING" for nivel, _, _ in registros)
+
+
+# --- PR2: validador do ano de exercício --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "ano",
+    [2024, "2024", " 2024 ", ["2024"], (2024,), 2024.0],
+)
+def test_um_ano_e_aceito(ano):
+    validado = validar_payload(EscolhaAnoPayload, {"ano_exercicio": ano})
+
+    assert validado.ano_exercicio == 2024
+    assert type(validado.ano_exercicio) is int
+
+
+@pytest.mark.parametrize(
+    "anos",
+    ["2021,2022,2023", "2021 e 2022", "2021-2022", [2021, 2022], ["2021", "2022"]],
+)
+def test_varios_anos_pedem_um_por_vez(anos):
+    with pytest.raises(EntradaInvalidaError) as exc:
+        validar_payload(EscolhaAnoPayload, {"ano_exercicio": anos})
+
+    assert exc.value.orientacao == MENSAGEM_UM_ANO_POR_VEZ
+    assert exc.value.resumo == "EscolhaAnoPayload: ano_exercicio=value_error"
+
+
+@pytest.mark.parametrize(
+    "ano", ["24", 1999, 2101, "dois mil", "", [], True, None, 2024.5, "２０２４"]
+)
+def test_ano_fora_do_formato_vira_orientacao_sem_valor(ano):
+    with pytest.raises(EntradaInvalidaError) as exc:
+        validar_payload(EscolhaAnoPayload, {"ano_exercicio": ano})
+
+    assert exc.value.orientacao == MENSAGEM_ANO_INVALIDO
+    assert "invalid literal" not in exc.value.orientacao
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anos", ["2021,2022,2023", [2021, 2022]])
+async def test_no_do_ano_recusa_varios_anos_sem_erro_nem_ano_gravado(anos, registros):
+    state = _estado({"ano_exercicio": anos})
+    state.data["inscricao_imobiliaria"] = "00000018"
+
+    state = await _workflow()._escolher_ano_exercicio(state)
+
+    assert state.status == "error"
+    assert state.agent_response.error_message == MENSAGEM_UM_ANO_POR_VEZ
+    assert "ano_exercicio" not in state.data
+    assert [nivel for nivel, _, _ in registros if nivel == "ERROR"] == []
+    [(_, texto, excecao)] = [r for r in registros if r[0] == "WARNING"]
+    assert excecao is None
+    assert "2021" not in texto
