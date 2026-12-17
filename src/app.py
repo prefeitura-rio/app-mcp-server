@@ -22,6 +22,7 @@ from src.middleware.http_guard import require_authenticated
 from src.middleware.hybrid_verifier import HybridTokenVerifier
 from src.observability.metrics import setup_metrics
 from src.observability.tracing import ToolCallTracingMiddleware, setup_tracing
+from src.context import AppContext, set_app_context
 from src.health.checks import register_default_checks
 from src.health.external_tables import run_probe_loop
 from src.health.registry import health_registry
@@ -156,7 +157,16 @@ def create_app() -> FastMCP:
         transitória e derrubar o pod por causa dela converteria degradação
         parcial em indisponibilidade total. O que impede o boot são erros de
         configuração, verificados antes disto por `run_startup_preflight()`.
+
+        Também é o dono do `AppContext` (CHATR-147): preenche o holder de
+        `src/context.py` na entrada — antes da primeira sondagem, que já usa o
+        backend Redis do health check — e fecha os recursos de leitura no
+        `finally`. Os clientes são criados sob demanda pelos acessores; aqui
+        não há I/O.
         """
+        app_context = AppContext()
+        set_app_context(app_context)
+
         try:
             results = await health_registry.run_all(force=True)
             for result in results:
@@ -228,7 +238,7 @@ def create_app() -> FastMCP:
             lineup_task = asyncio.create_task(run_refresh_loop())
 
         try:
-            yield {}
+            yield {"app": app_context}
         finally:
             for task in (probe_task, dlq_drain_task, lineup_task):
                 if task is None:
@@ -254,6 +264,11 @@ def create_app() -> FastMCP:
             # ser o "handler anterior" que ela restaura e re-levanta.
             set_ready(False)
             logger.info("Shutdown iniciado: readiness marcada como indisponível.")
+
+            # Recursos de leitura do `AppContext`, depois das tasks acima (que
+            # os usam) e da readiness. Fica de fora o que o SIGTERM exige:
+            # o caminho de escrita do BigQuery, que tem encerramento próprio.
+            await app_context.aclose()
 
     mcp_kwargs = {
         "name": Settings.SERVER_NAME,

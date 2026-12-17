@@ -57,7 +57,7 @@ class FakeResponse:
 
 
 @pytest.mark.asyncio
-async def test_rmi_oauth2_token_manager_and_helpers(monkeypatch):
+async def test_rmi_oauth2_token_manager_and_helpers(monkeypatch, app_context):
     ensure_package("src", PROJECT_ROOT / "src")
     ensure_package("src.config", PROJECT_ROOT / "src" / "config")
     ensure_package("src.utils", PROJECT_ROOT / "src" / "utils")
@@ -123,7 +123,17 @@ async def test_rmi_oauth2_token_manager_and_helpers(monkeypatch):
     assert token_cached == "token-123"
     assert fake_client.calls == []
 
-    module._token_manager = None
+    # O gerenciador do processo mora no `AppContext`: é criado na primeira
+    # chamada e reaproveitado (o token em cache vale para as seguintes).
+    fake_client.calls.clear()
+    assert app_context.token_manager is None
+    assert await module.get_rmi_access_token() == "token-123"
+    gerenciador = app_context.token_manager
+    assert isinstance(gerenciador, module.OAuth2TokenManager)
+    assert await module.get_rmi_access_token() == "token-123"
+    assert app_context.token_manager is gerenciador
+    assert len(fake_client.calls) == 1
+
     monkeypatch.setattr(
         module, "get_rmi_access_token", lambda: asyncio.sleep(0, result="abc")
     )

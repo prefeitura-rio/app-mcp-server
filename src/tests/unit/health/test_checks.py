@@ -29,13 +29,6 @@ def fake_env(monkeypatch):
     return env
 
 
-@pytest.fixture(autouse=True)
-def _reset_backend():
-    checks.reset_redis_backend()
-    yield
-    checks.reset_redis_backend()
-
-
 @pytest.mark.asyncio
 async def test_redis_respondendo_vira_up(monkeypatch):
     backend = types.SimpleNamespace(health_check=AsyncMock(return_value=True))
@@ -54,7 +47,7 @@ async def test_redis_sem_resposta_levanta_erro_controlado(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_backend_redis_e_reaproveitado(monkeypatch, fake_env):
+async def test_backend_redis_e_reaproveitado(monkeypatch, fake_env, app_context):
     criados = []
 
     class FakeRedisBackend:
@@ -67,12 +60,14 @@ async def test_backend_redis_e_reaproveitado(monkeypatch, fake_env):
         sys.modules, "src.tools.multi_step_service.core.state", fake_state
     )
 
-    checks._get_redis_backend()
+    primeiro = checks._get_redis_backend()
     checks._get_redis_backend()
     checks._get_redis_backend()
 
     # Recriar o cliente a cada probe vazaria conexões do pool.
     assert len(criados) == 1
+    # O backend mora no `AppContext`, não numa variável de módulo.
+    assert app_context.redis_backend is primeiro
 
 
 @pytest.mark.asyncio

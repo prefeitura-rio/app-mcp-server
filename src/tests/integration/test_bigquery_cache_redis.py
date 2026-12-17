@@ -25,6 +25,8 @@ from pathlib import Path
 
 import pytest
 
+from src.context import get_app_context
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
@@ -170,11 +172,12 @@ def _montar(monkeypatch, alias, cliente=None):
     return module, cliente
 
 
-async def _fechar(module):
-    cliente = module._async_redis_client
-    if cliente is not None:
-        await cliente.aclose()
-        module._async_redis_client = None
+async def _fechar():
+    """Fecha o que o teste abriu no `AppContext` — o cliente Redis real inclusive.
+
+    Usa o mesmo `aclose()` que o lifespan chama no shutdown.
+    """
+    await get_app_context().aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +197,7 @@ async def test_grava_no_redis_com_a_chave_semantica_esperada(monkeypatch, redis_
             cache_key_parts={"plus8": "589R3QWR+", "cats": ["SAUDE", "EDUCACAO"]},
         )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     fp = module._sql_fingerprint("select * from equipamentos")
     esperada = f"bq_cache:{NS}:cats=EDUCACAO,SAUDE:plus8=589R3QWR+:sql={fp}"
@@ -221,7 +224,7 @@ async def test_query_alterada_ocupa_chave_propria_no_servidor(monkeypatch, redis
             "select a, b from t", cache_ttl_seconds=300, **partes
         )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     chaves = sorted(redis_cli.scan_iter(match=f"bq_cache:{NS}:*plus8=589R3QWR+*"))
     assert len(chaves) == 2, chaves
@@ -241,7 +244,7 @@ async def test_consulta_repetida_nao_toca_no_bigquery(monkeypatch, redis_cli):
             "select 1", cache_ttl_seconds=300, **partes
         )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     assert cliente.execucoes == 1
     assert primeira == segunda == [{"n": 1}]
@@ -260,7 +263,7 @@ async def test_ttl_chega_ao_servidor_com_jitter(monkeypatch, redis_cli):
                 cache_key_parts={"i": i},
             )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     ttls = [redis_cli.ttl(k) for k in redis_cli.scan_iter(match=PADRAO_DE_LIMPEZA)]
     assert len(ttls) == 8
@@ -309,7 +312,7 @@ async def test_invalidacao_por_regiao_com_scan_e_del(monkeypatch, redis_cli):
         )
         assert cliente.execucoes == 3
     finally:
-        await _fechar(module)
+        await _fechar()
 
 
 @pytest.mark.asyncio
@@ -324,7 +327,7 @@ async def test_ordem_das_categorias_gera_uma_unica_chave(monkeypatch, redis_cli)
                 cache_key_parts={"plus8": "X", "cats": cats},
             )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     assert len(list(redis_cli.scan_iter(match=PADRAO_DE_LIMPEZA))) == 1
     assert cliente.execucoes == 1
@@ -349,7 +352,7 @@ async def test_tabela_ausente_nao_deixa_chave_no_redis(monkeypatch, redis_cli):
             cache_key_parts={"plus8": "X"},
         )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     assert linhas == []
     assert list(redis_cli.scan_iter(match=PADRAO_DE_LIMPEZA)) == []
@@ -372,7 +375,7 @@ async def test_ttl_zero_nao_deixa_chave_no_redis(monkeypatch, redis_cli):
             cache_key_parts={"plus8": "X"},
         )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     assert cliente.execucoes == 2
     assert list(redis_cli.scan_iter(match=PADRAO_DE_LIMPEZA)) == []
@@ -393,7 +396,7 @@ async def test_single_flight_com_redis_real(monkeypatch, redis_cli):
             ]
         )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     assert cliente.execucoes == 1
     assert all(r == [{"n": 1}] for r in resultados)
@@ -429,7 +432,7 @@ async def test_tipos_ricos_sobrevivem_ao_round_trip_real(monkeypatch, redis_cli)
             "select 1", cache_ttl_seconds=300, **partes
         )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     assert cliente.execucoes == 1
     assert no_miss == no_hit
@@ -455,7 +458,7 @@ async def test_o_cache_nao_invade_o_espaco_de_chaves_da_sessao(monkeypatch, redi
             cache_key_parts={"plus8": "X"},
         )
     finally:
-        await _fechar(module)
+        await _fechar()
 
     criadas = list(redis_cli.scan_iter(match=PADRAO_DE_LIMPEZA))
     assert criadas

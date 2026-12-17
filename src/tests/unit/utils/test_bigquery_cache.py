@@ -223,6 +223,28 @@ async def test_redis_fora_do_ar_degrada_para_o_bigquery(monkeypatch):
     assert cliente.execucoes == 1
 
 
+@pytest.mark.asyncio
+async def test_cache_usa_o_redis_do_app_context(monkeypatch, app_context):
+    """CHATR-147: o teste troca o recurso no contexto, sem `monkeypatch` no módulo.
+
+    O acessor `get_async_redis_client` fica como está; quem decide qual Redis
+    ele devolve é o `AppContext` instalado — o mesmo ponto de substituição que
+    o lifespan usa em produção.
+    """
+    module = _load_bigquery_module(monkeypatch, "bq_cache_via_contexto")
+    cliente = _ClienteBQ()
+    redis = _RedisFalso()
+    monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
+    app_context.redis_async = redis
+
+    await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
+    await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
+
+    assert cliente.execucoes == 1
+    assert len(redis.setex_calls) == 1
+    assert await module.get_async_redis_client() is redis
+
+
 # ---------------------------------------------------------------------------
 # Chave semântica
 # ---------------------------------------------------------------------------
@@ -550,18 +572,45 @@ async def test_chaves_diferentes_nao_se_bloqueiam(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_locks_sao_liberados_apos_uso(monkeypatch):
+async def test_locks_sao_liberados_apos_uso(monkeypatch, app_context):
     """Sem limpeza, o dicionário de locks cresceria sem limite."""
     module, _cliente, _ = _montar(monkeypatch, "bq_cache_locks_limpos")
 
     await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
 
-    assert module._inflight_locks == {}
-    assert module._inflight_refs == {}
+    assert app_context.inflight_locks == {}
+    assert app_context.inflight_refs == {}
 
 
 @pytest.mark.asyncio
-async def test_lock_liberado_mesmo_quando_a_query_falha(monkeypatch):
+async def test_trocar_o_contexto_com_a_chamada_em_voo_nao_deixa_lock_para_tras(
+    monkeypatch, app_context
+):
+    """O lifespan entra, ou um teste troca o holder, com uma query em andamento.
+
+    O `finally` do single-flight tem de liberar a chave no mesmo par de
+    dicionários em que ela foi registrada. Se relesse o holder, tentaria limpar
+    no contexto novo, deixaria o lock órfão no antigo e a chave ficaria travada
+    para quem ainda enxerga aquele contexto.
+    """
+    from src.context import AppContext, get_app_context, set_app_context
+
+    module, _cliente, _ = _montar(monkeypatch, "bq_cache_troca_de_contexto")
+    novo = AppContext()
+
+    async with module._single_flight("chave"):
+        assert "chave" in app_context.inflight_locks
+        assert set_app_context(novo) is app_context
+
+    assert app_context.inflight_locks == {}
+    assert app_context.inflight_refs == {}
+    assert novo.inflight_locks == {}
+    assert novo.inflight_refs == {}
+    assert get_app_context() is novo
+
+
+@pytest.mark.asyncio
+async def test_lock_liberado_mesmo_quando_a_query_falha(monkeypatch, app_context):
     """Exceção não pode deixar a chave travada para sempre."""
     module, _c, _r = _montar(
         monkeypatch,
@@ -572,7 +621,7 @@ async def test_lock_liberado_mesmo_quando_a_query_falha(monkeypatch):
     with pytest.raises(Exception, match="Failed to execute BigQuery query"):
         await module.get_bigquery_result("select 1", cache_ttl_seconds=120)
 
-    assert module._inflight_locks == {}
+    assert app_context.inflight_locks == {}
 
 
 @pytest.mark.asyncio
@@ -651,7 +700,7 @@ def test_normalizacao_e_recursiva_em_estruturas_aninhadas(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cliente_redis_e_criado_com_timeout_de_socket(monkeypatch):
+async def test_cliente_redis_e_criado_com_timeout_de_socket(monkeypatch, app_context):
     """Sem timeout, um Redis que aceita conexão e não responde pendura o tool call.
 
     A leitura do cache acontece fora do `asyncio.wait_for` que protege a query,
@@ -665,11 +714,12 @@ async def test_cliente_redis_e_criado_com_timeout_de_socket(monkeypatch):
     )
 
     capturado = {}
+    cliente = object()
 
     def _from_url(url, **kwargs):
         capturado["url"] = url
         capturado.update(kwargs)
-        return object()
+        return cliente
 
     # Substitui o `from_url` do módulo real em vez de plantar um dublê em
     # `sys.modules`: `import redis.asyncio as redis` resolve pelo atributo do
@@ -678,17 +728,23 @@ async def test_cliente_redis_e_criado_com_timeout_de_socket(monkeypatch):
     import redis.asyncio as redis_asyncio
 
     monkeypatch.setattr(redis_asyncio.Redis, "from_url", staticmethod(_from_url))
-    module._async_redis_client = None
+    # Contexto novo (fixture): ainda não há cliente, então o construtor roda.
+    assert app_context.redis_async is None
 
-    await module.get_async_redis_client()
+    assert await module.get_async_redis_client() is cliente
 
     assert capturado["socket_connect_timeout"] == 2.0
     assert capturado["socket_timeout"] == 2.0
     assert capturado["decode_responses"] is True
+    # O cliente mora no `AppContext` e é reaproveitado, não reconstruído.
+    assert app_context.redis_async is cliente
+    assert await module.get_async_redis_client() is cliente
 
 
 @pytest.mark.asyncio
-async def test_falha_ao_criar_o_cliente_redis_nao_derruba_a_query(monkeypatch):
+async def test_falha_ao_criar_o_cliente_redis_nao_derruba_a_query(
+    monkeypatch, app_context
+):
     """Redis mal configurado degrada para o BigQuery, não estoura no import."""
     module = _load_bigquery_module(
         monkeypatch, "bq_cache_redis_init_erro", REDIS_URL="redis://localhost:6379/0"
@@ -700,11 +756,11 @@ async def test_falha_ao_criar_o_cliente_redis_nao_derruba_a_query(monkeypatch):
         raise ValueError("URL malformada")
 
     monkeypatch.setattr(redis_asyncio.Redis, "from_url", staticmethod(_explode))
-    module._async_redis_client = None
     cliente = _ClienteBQ()
     monkeypatch.setattr(module, "get_bigquery_client", lambda: cliente)
 
     assert await module.get_async_redis_client() is None
+    assert app_context.redis_async is None
     assert await module.get_bigquery_result("select 1", cache_ttl_seconds=120) == [
         {"n": 1}
     ]

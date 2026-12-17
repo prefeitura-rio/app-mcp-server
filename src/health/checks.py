@@ -15,35 +15,32 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Optional
+from typing import Any
 
+from src.context import get_app_context
 from src.health import external_tables, preflight
 from src.health.models import CheckStatus, HealthCheckError
 from src.health.registry import HealthRegistry, health_registry
 from src.observability import metrics
 from src.utils.log import logger
 
-# Backend Redis dedicado ao health check, criado uma única vez: o cliente
-# mantém um pool de conexões, e recriá-lo a cada probe vazaria conexões.
-_redis_backend: Optional[Any] = None
-
 
 def _get_redis_backend():
-    global _redis_backend
-    if _redis_backend is None:
+    """Backend Redis dedicado ao health check, criado uma única vez.
+
+    O cliente mantém um pool de conexões, e recriá-lo a cada probe vazaria
+    conexões. Fica no `AppContext` (ver `src/context.py`), que o lifespan fecha
+    no shutdown.
+    """
+    ctx = get_app_context()
+    if ctx.redis_backend is None:
         from src.config import env
         from src.tools.multi_step_service.core.state import RedisBackend
 
-        _redis_backend = RedisBackend(
+        ctx.redis_backend = RedisBackend(
             redis_url=env.REDIS_URL, ttl_seconds=env.REDIS_TTL_SECONDS
         )
-    return _redis_backend
-
-
-def reset_redis_backend() -> None:
-    """Descarta o backend cacheado (usado nos testes)."""
-    global _redis_backend
-    _redis_backend = None
+    return ctx.redis_backend
 
 
 async def check_redis() -> CheckStatus:

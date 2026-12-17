@@ -324,7 +324,7 @@ async def test_timeout_nao_grava_nada_no_cache(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_timeout_libera_o_lock_de_single_flight(monkeypatch):
+async def test_timeout_libera_o_lock_de_single_flight(monkeypatch, app_context):
     """Chave travada para sempre transformaria um timeout em pane permanente."""
     module, _cliente, _redis = _montar(monkeypatch, "bq_timeout_lock", delay=0.8)
 
@@ -333,8 +333,8 @@ async def test_timeout_libera_o_lock_de_single_flight(monkeypatch):
             "select 1", cache_ttl_seconds=3600, timeout_seconds=0.2
         )
 
-    assert module._inflight_locks == {}
-    assert module._inflight_refs == {}
+    assert app_context.inflight_locks == {}
+    assert app_context.inflight_refs == {}
 
 
 @pytest.mark.asyncio

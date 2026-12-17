@@ -421,7 +421,7 @@ async def test_leitura_roda_no_pool_dedicado(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_pool_dedicado_respeita_o_tamanho_configurado(monkeypatch):
+async def test_pool_dedicado_respeita_o_tamanho_configurado(monkeypatch, app_context):
     """O limite é intencional: saturação vira TimeoutError, não fila invisível."""
     module, _cliente = _montar(
         monkeypatch, "bq_exc_pool_tamanho", None, **{"BIGQUERY_READ_MAX_WORKERS": 3}
@@ -432,10 +432,12 @@ async def test_pool_dedicado_respeita_o_tamanho_configurado(monkeypatch):
     assert executor._max_workers == 3
     # Segunda chamada devolve o mesmo pool: um por processo, como o client.
     assert module._get_read_executor() is executor
+    # E ele mora no `AppContext`, que o lifespan encerra no shutdown.
+    assert app_context.read_executor is executor
 
 
 @pytest.mark.asyncio
-async def test_shutdown_do_pool_e_idempotente(monkeypatch):
+async def test_shutdown_do_pool_e_idempotente(monkeypatch, app_context):
     """`atexit` pode disparar junto com um encerramento explícito."""
     module, _cliente = _montar(monkeypatch, "bq_exc_pool_shutdown")
 
@@ -443,7 +445,7 @@ async def test_shutdown_do_pool_e_idempotente(monkeypatch):
     module._shutdown_read_executor()
     module._shutdown_read_executor()  # não pode estourar
 
-    assert module._read_executor is None
+    assert app_context.read_executor is None
 
 
 @pytest.mark.asyncio
