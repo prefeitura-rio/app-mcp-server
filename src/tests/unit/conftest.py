@@ -67,6 +67,16 @@ _load_module_directly(
 
 
 @pytest.fixture(autouse=True)
+def envio_ao_interceptor_sincrono(monkeypatch):
+    """O POST ao interceptor sai em background em produção (CHATR-495). Aqui ele
+    é aguardado, para os testes que capturam o payload conferirem logo após a
+    chamada; os testes do envio em background religam a chave."""
+    from src.utils import error_interceptor
+
+    monkeypatch.setattr(error_interceptor, "ENVIO_EM_BACKGROUND", False)
+
+
+@pytest.fixture(autouse=True)
 def block_real_error_interceptor():
     """Bloqueia chamadas reais ao error interceptor em todos os testes unitários."""
     with patch(
