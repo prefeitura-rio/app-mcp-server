@@ -36,7 +36,7 @@ _NUMEROS = re.compile(r"\d+")
 _ENDPOINTS_DE_CONSULTA = frozenset({"v2/cdas/dividas-contribuinte"})
 
 # Recusa padrão do ASP.NET, dada antes de a chamada chegar ao controller.
-_RECUSA_PADRAO = {"Message": "Authorization has been denied for this request."}
+_TEXTO_DA_RECUSA = "Authorization has been denied for this request."
 
 _FALHA_DE_REDE = re.compile(r"time[d -]*out|connect|conex[ãa]o", re.IGNORECASE)
 _FALA_DO_TOKEN = re.compile(
@@ -45,16 +45,37 @@ _FALA_DO_TOKEN = re.compile(
 )
 
 
+def e_a_recusa_padrao(resposta: Any) -> bool:
+    """
+    A resposta é a recusa do token, dada antes de o endpoint rodar (CHATR-496)?
+
+    Pelo relay ela chega como `{"$id": "1", "message": <texto>}`, medido em
+    18/12/2026 no endpoint de consulta; na emissão, o formato não foi medido. O
+    ASP.NET sem a serialização da PGM manda só `Message`. É o que libera repetir
+    a emissão de guia, então o texto tem de ser exato e, fora o `$id` (numeração
+    de objeto do serializador), nenhum outro campo é aceito.
+    """
+    if not isinstance(resposta, dict):
+        return False
+    campos = [
+        (str(campo).lower(), valor)
+        for campo, valor in resposta.items()
+        if campo != "$id"
+    ]
+    return campos == [("message", _TEXTO_DA_RECUSA)]
+
+
 def token_sob_suspeita(resposta: Any) -> bool:
     """
     A resposta pode ser uma recusa do token que veio do cache (CHATR-496)?
 
-    O relay não repassa um formato conhecido para o 401/403 da PGM, então vale
-    o contrário do contrato: só a resposta com `success` é da PGM de verdade, e
-    qualquer outra (vazia, texto, lista, dict sem `success`) põe o token sob
-    suspeita. Suspeitar à toa custa um pedido de token; não suspeitar deixaria
-    um token revogado no cache até o TTL, e a resposta vazia viraria "sem
-    débitos". Ficam de fora as falhas de rede do relay, que nada dizem do token.
+    A recusa conhecida é a de `e_a_recusa_padrao`, mas outras podem chegar em
+    outro formato, então vale o contrário do contrato: só a resposta com
+    `success` é da PGM de verdade, e qualquer outra (vazia, texto, lista, dict
+    sem `success`) põe o token sob suspeita. Suspeitar à toa custa um pedido de
+    token; não suspeitar deixaria um token revogado no cache até o TTL, e a
+    resposta vazia viraria "sem débitos". Ficam de fora as falhas de rede do
+    relay, que nada dizem do token.
     """
     if not isinstance(resposta, dict):
         return True
@@ -380,8 +401,8 @@ async def pgm_api(
 
             if do_cache and token_sob_suspeita(response):
                 await invalidar_token(consumidor, access_token)
-                repetir = (
-                    endpoint in _ENDPOINTS_DE_CONSULTA or response == _RECUSA_PADRAO
+                repetir = endpoint in _ENDPOINTS_DE_CONSULTA or e_a_recusa_padrao(
+                    response
                 )
                 logger.warning(
                     {

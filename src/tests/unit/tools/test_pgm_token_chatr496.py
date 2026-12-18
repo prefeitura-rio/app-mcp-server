@@ -373,20 +373,28 @@ async def test_invalidar_sem_redis_nao_levanta(redis, metricas):
 # ---------------------------------------------------------------------------
 
 
-RECUSA_PADRAO = {"Message": "Authorization has been denied for this request."}
+# A recusa da PGM a um token inválido, como chega pelo relay: medida em
+# 18/12/2026 no endpoint de consulta, não na emissão.
+RECUSA_PADRAO = {
+    "$id": "1",
+    "message": "Authorization has been denied for this request.",
+}
+# A mesma recusa sem a serialização da PGM.
+RECUSA_DO_ASPNET = {"Message": "Authorization has been denied for this request."}
 HTML = json.JSONDecodeError("Expecting value", "<html>", 0)
 ENDPOINT_CONSULTA = "v2/cdas/dividas-contribuinte"
 ENDPOINTS_EMISSAO = (
     "v2/guiapagamento/emitir/avista",
     "v2/guiapagamento/emitir/regularizacao",
 )
-# O formato real da recusa pelo relay não é conhecido: estes são os possíveis.
+# Além da recusa conhecida, formatos em que outra poderia chegar.
 RECUSAS = [
     None,
     HTML,
     "Unauthorized",
     [],
     RECUSA_PADRAO,
+    RECUSA_DO_ASPNET,
     {"Message": "Token expirado"},
     {"status_code": 401},
     {"error": {"code": 401}},
@@ -406,6 +414,35 @@ RECUSAS = [
 )
 def test_resposta_que_nao_poe_o_token_sob_suspeita(resposta):
     assert not divida_ativa.token_sob_suspeita(resposta)
+
+
+@pytest.mark.parametrize("recusa", [RECUSA_PADRAO, RECUSA_DO_ASPNET], ids=repr)
+def test_reconhece_a_recusa_padrao(recusa):
+    assert divida_ativa.e_a_recusa_padrao(recusa)
+
+
+@pytest.mark.parametrize(
+    "resposta",
+    [
+        None,
+        "",
+        RECUSA_PADRAO["message"],
+        [],
+        [RECUSA_PADRAO],
+        401,
+        {},
+        {"$id": "1"},
+        {"$id": "1", "message": None},
+        {**RECUSA_PADRAO, "data": None},
+        {**RECUSA_PADRAO, "$values": []},
+        {**RECUSA_PADRAO, **RECUSA_DO_ASPNET},
+        {1: RECUSA_PADRAO["message"]},
+    ],
+    ids=repr,
+)
+def test_nao_confunde_outra_resposta_com_a_recusa_padrao(resposta):
+    """Chamada direta: no `pgm_api`, uma exceção aqui passaria por "não repetiu"."""
+    assert divida_ativa.e_a_recusa_padrao(resposta) is False
 
 
 @pytest.fixture
@@ -476,8 +513,12 @@ async def test_consulta_com_token_recusado_renova_e_repete(
 @pytest.mark.parametrize("endpoint", ENDPOINTS_EMISSAO)
 @pytest.mark.parametrize(
     "resposta",
-    [r for r in RECUSAS if r is not RECUSA_PADRAO]
+    [r for r in RECUSAS if r not in (RECUSA_PADRAO, RECUSA_DO_ASPNET)]
     + [
+        {**RECUSA_PADRAO, "data": [{"guia": "sintetica"}]},
+        {**RECUSA_PADRAO, "success": False},
+        {"$id": "1", "message": "Authorization has been denied for this guide."},
+        {"$id": "1", "error": RECUSA_PADRAO["message"]},
         {"ExceptionMessage": "The remote server returned an error: (401)."},
         {"error": "Falha ao registrar boleto: HTTP 403"},
         {"error": "Request aborted after 401 ms"},
@@ -501,9 +542,12 @@ async def test_emissao_com_resposta_suspeita_nunca_repete(
 
 
 @pytest.mark.asyncio
-async def test_emissao_com_a_recusa_padrao_repete_uma_vez(redis, pgm_com_token_velho):
-    pgm_com_token_velho["respostas"] = [RECUSA_PADRAO]
-    endpoint = ENDPOINTS_EMISSAO[0]
+@pytest.mark.parametrize("endpoint", ENDPOINTS_EMISSAO)
+@pytest.mark.parametrize("recusa", [RECUSA_PADRAO, RECUSA_DO_ASPNET], ids=repr)
+async def test_emissao_com_a_recusa_padrao_repete_uma_vez(
+    redis, pgm_com_token_velho, endpoint, recusa
+):
+    pgm_com_token_velho["respostas"] = [recusa]
 
     assert await _consultar(endpoint, consumidor=endpoint) == {"ok": True}
     assert len(pgm_com_token_velho["negocio"]) == 2
