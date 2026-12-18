@@ -403,4 +403,6 @@ async def test_extrator_que_falha_nao_envia_valor(transport, monkeypatch):
         "url": "str",
         "method": "str",
         "request_kwargs": "dict",
+        # Prazo do orçamento da PGM (CHATR-505): só o tipo, como os demais.
+        "timeout": "Timeout",
     }

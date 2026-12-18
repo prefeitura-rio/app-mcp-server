@@ -115,3 +115,21 @@ def sample_user_id():
 def sample_address():
     """Endereço padrão para testes."""
     return "Av. Presidente Vargas, 1 - Centro, Rio de Janeiro"
+
+
+@pytest.fixture(autouse=True)
+def cache_do_token_da_pgm_sem_redis(monkeypatch):
+    """O cache do token da PGM (CHATR-496) não usa Redis nos testes unitários.
+
+    O `REDIS_URL` do CI aponta para um Redis de verdade, e o `pgm_api` real
+    (testes do DEV-488, por exemplo) gravaria lock e token nele. Sem Redis o
+    token é sempre pedido, como antes do cache; os testes do próprio cache
+    (`test_pgm_token_chatr496.py`) trocam isto por um Redis dublê.
+    """
+
+    from src.tools import pgm_token
+
+    async def sem_redis():
+        return None
+
+    monkeypatch.setattr(pgm_token, "_cliente_redis", sem_redis)

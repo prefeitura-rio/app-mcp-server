@@ -1,19 +1,63 @@
 import ast
+import json
 import re
 import time
 import asyncio
 from functools import wraps
 from typing import Dict, Any, List, Optional
 
+import httpx
+from opentelemetry import trace
 
+
+from src.tools.pgm_token import invalidar_token, obter_token
 from src.tools.utils import internal_request
 from src.tools.valores_pagamento import valor_brl_para_numero, valor_da_guia
 from src.utils.log import logger
 from src.utils.error_interceptor import interceptor
 from src.config import env
 
+# Prazo de conexão ao relay dentro do orçamento da PGM (CHATR-505), e a folga da
+# rede de segurança do `asyncio.timeout` sobre o orçamento.
+_PGM_CONNECT_TIMEOUT_S = 5.0
+_PGM_FOLGA_S = 2.0
+
 
 _NUMEROS = re.compile(r"\d+")
+
+# Endpoints da PGM que só leem. Só neles repetir a chamada é sempre seguro: os
+# demais emitem guia, e repetir por engano emitiria duas.
+_ENDPOINTS_DE_CONSULTA = frozenset({"v2/cdas/dividas-contribuinte"})
+
+# Recusa padrão do ASP.NET, dada antes de a chamada chegar ao controller.
+_RECUSA_PADRAO = {"Message": "Authorization has been denied for this request."}
+
+_FALHA_DE_REDE = re.compile(r"time[d -]*out|connect|conex[ãa]o", re.IGNORECASE)
+_FALA_DO_TOKEN = re.compile(
+    r"\btoken\b|unauthori[sz]ed|authorization has been denied|n[ãa]o autorizad",
+    re.IGNORECASE,
+)
+
+
+def token_sob_suspeita(resposta: Any) -> bool:
+    """
+    A resposta pode ser uma recusa do token que veio do cache (CHATR-496)?
+
+    O relay não repassa um formato conhecido para o 401/403 da PGM, então vale
+    o contrário do contrato: só a resposta com `success` é da PGM de verdade, e
+    qualquer outra (vazia, texto, lista, dict sem `success`) põe o token sob
+    suspeita. Suspeitar à toa custa um pedido de token; não suspeitar deixaria
+    um token revogado no cache até o TTL, e a resposta vazia viraria "sem
+    débitos". Ficam de fora as falhas de rede do relay, que nada dizem do token.
+    """
+    if not isinstance(resposta, dict):
+        return True
+    if resposta.get("success"):
+        return False
+    texto = " ".join(str(valor) for valor in resposta.values())
+    if "success" in resposta:
+        return bool(_FALA_DO_TOKEN.search(texto))
+    return not _FALHA_DE_REDE.search(texto)
 
 
 def modelo_da_mensagem_pgm(mensagem: Any) -> str:
@@ -223,36 +267,93 @@ async def pgm_api(
     """
     if data is None:
         data = {}
+    # Orçamento de tempo de token + chamada de negócio (CHATR-505). Cada fase
+    # recebe como prazo do httpx o que sobra do orçamento, e o estouro sai como
+    # `httpx.TimeoutException`, reportado uma vez pelo cliente HTTP. O
+    # `asyncio.timeout` com folga é só a rede de segurança para uma resposta
+    # que chegue a conta-gotas (o prazo do httpx vale por leitura de socket).
+    inicio = time.monotonic()
+    fase = "token"
+
+    def prazo_restante(teto: float = env.PGM_TOTAL_BUDGET_SECONDS) -> httpx.Timeout:
+        restante = env.PGM_TOTAL_BUDGET_SECONDS - (time.monotonic() - inicio)
+        segundos = min(teto, restante)
+        if segundos <= 0:
+            raise TimeoutError("orçamento de tempo da PGM esgotado")
+        return httpx.Timeout(segundos, connect=min(_PGM_CONNECT_TIMEOUT_S, segundos))
+
     try:
-        auth_response = await internal_request(
-            url=f"{env.CHATBOT_PGM_API_URL}/security/token",
-            method="POST",
-            request_kwargs={
-                "verify": False,
-                "headers": {},
-                "data": {
-                    "grant_type": "password",
-                    "Consumidor": consumidor,
-                    "ChaveAcesso": env.CHATBOT_PGM_ACCESS_KEY,
+
+        async def pedir_token() -> Any:
+            return await internal_request(
+                url=f"{env.CHATBOT_PGM_API_URL}/security/token",
+                method="POST",
+                request_kwargs={
+                    "verify": False,
+                    "headers": {},
+                    "data": {
+                        "grant_type": "password",
+                        "Consumidor": consumidor,
+                        "ChaveAcesso": env.CHATBOT_PGM_ACCESS_KEY,
+                    },
                 },
-            },
-        )
+                timeout=prazo_restante(env.PGM_TOKEN_TIMEOUT_SECONDS),
+            )
 
-        if "access_token" not in auth_response:
-            raise Exception("Failed to get PGM access token")
+        async def chamar(access_token: str) -> Any:
+            return await internal_request(
+                url=f"{env.CHATBOT_PGM_API_URL}/{endpoint}",
+                method="POST",
+                request_kwargs={
+                    "verify": False,
+                    "headers": {"Authorization": f"Bearer {access_token}"},
+                    "data": data,
+                },
+                timeout=prazo_restante(),
+            )
 
-        token = f"Bearer {auth_response['access_token']}"
-        logger.info("Token de autenticação obtido com sucesso")
+        async with asyncio.timeout(env.PGM_TOTAL_BUDGET_SECONDS + _PGM_FOLGA_S):
+            # O token vem do cache no Redis quando ainda vale (CHATR-496).
+            access_token, do_cache = await obter_token(consumidor, pedir_token)
+            logger.info(
+                "Token de autenticação obtido com sucesso"
+                + (" (cache)" if do_cache else "")
+            )
 
-        response = await internal_request(
-            url=f"{env.CHATBOT_PGM_API_URL}/{endpoint}",
-            method="POST",
-            request_kwargs={
-                "verify": False,
-                "headers": {"Authorization": token},
-                "data": data,
-            },
-        )
+            fase = "consulta"
+            corpo_invalido: Optional[ValueError] = None
+            try:
+                response = await chamar(access_token)
+            except json.JSONDecodeError as erro:
+                # Corpo que não é JSON (ex.: a página HTML de um 401).
+                if not do_cache:
+                    raise
+                response, corpo_invalido = None, erro
+
+            if do_cache and token_sob_suspeita(response):
+                await invalidar_token(consumidor, access_token)
+                repetir = (
+                    endpoint in _ENDPOINTS_DE_CONSULTA or response == _RECUSA_PADRAO
+                )
+                logger.warning(
+                    {
+                        "event": "pgm_token_sob_suspeita",
+                        "endpoint": endpoint,
+                        "consumidor": consumidor,
+                        "repetir": repetir,
+                        "resposta": resumir_resposta_pgm(response),
+                    }
+                )
+                if repetir:
+                    # Uma única vez, com outro token.
+                    fase = "token"
+                    access_token, _ = await obter_token(
+                        consumidor, pedir_token, recusado=access_token
+                    )
+                    fase = "consulta"
+                    response = await chamar(access_token)
+                elif corpo_invalido is not None:
+                    raise corpo_invalido
 
         resumo: Dict[str, Any] = {
             "event": "pgm_api_resposta",
@@ -303,16 +404,22 @@ async def pgm_api(
 
         return {"erro": True, "motivos": motivos}
 
-    except (asyncio.TimeoutError, TimeoutError) as e:
+    except (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException) as e:
+        duracao_s = round(time.monotonic() - inicio, 1)
         logger.error(
             {
                 "event": "pgm_api_timeout_error",
                 "endpoint": endpoint,
                 "consumidor": consumidor,
+                "fase": fase,
+                "duracao_s": duracao_s,
                 "error": "Timeout ao conectar com o sistema de dívida ativa",
                 "error_type": type(e).__name__,
             }
         )
+        span = trace.get_current_span()
+        span.set_attribute("pgm.timeout.fase", fase)
+        span.set_attribute("pgm.timeout.duracao_s", duracao_s)
         return {
             "erro": True,
             "motivos": "O sistema de dívida ativa está temporariamente indisponível. Por favor, tente novamente em alguns instantes.",
