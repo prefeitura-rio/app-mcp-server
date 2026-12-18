@@ -14,10 +14,11 @@ from typing import NoReturn
 
 from src.config import env
 
-# Marca a exceção como já reportada. Quem chama `falha_tecnica` é responsável pelo
-# reporte ao error interceptor (com o contexto que só ele tem); o decorator
-# `@interceptor` pula exceções com esta marca para não reportar a mesma falha duas
-# vezes.
+# Marca a exceção como já reportada; o decorator `@interceptor` pula exceções com
+# esta marca para não reportar a mesma falha duas vezes. Quem chama `falha_tecnica`
+# é responsável pelo reporte (com o contexto que só ele tem). Fora daqui, quem marca
+# é quem reporta: o próprio `@interceptor` e o `InterceptedHTTPClient`, por
+# `marcar_como_reportada` (CHATR-495).
 JA_REPORTADA = "_mcp_falha_tecnica_ja_reportada"
 
 

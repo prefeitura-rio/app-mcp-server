@@ -35,6 +35,10 @@ def _pgm_token_sem_cache() -> types.SimpleNamespace:
     )
 
 
+async def _sem_report(**_kwargs):
+    return True
+
+
 @pytest.fixture
 def divida_module(monkeypatch):
     """Carrega `divida_ativa.py` isolado, como em `test_divida_ativa.py`."""
@@ -48,7 +52,9 @@ def divida_module(monkeypatch):
         error=lambda *_args, **_kwargs: None,
     )
     interceptor_module = types.SimpleNamespace(
-        interceptor=lambda *args, **kwargs: lambda func: func
+        interceptor=lambda *args, **kwargs: lambda func: func,
+        marcar_como_reportada=lambda _erro: None,
+        send_general_error=_sem_report,
     )
 
     monkeypatch.setitem(

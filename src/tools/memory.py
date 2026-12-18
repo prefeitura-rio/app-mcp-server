@@ -94,7 +94,11 @@ async def get_memories(
     headers = {"Authorization": await get_authorization_header()}
 
     async with InterceptedHTTPClient(
-        source={"source": "mcp", "tool": "memory"},
+        source={
+            "source": "mcp",
+            "tool": "memory",
+            "function": "get_memories",
+        },
         timeout=120.0,
         report_endpoint=report_endpoint,
     ) as client:
@@ -205,7 +209,11 @@ async def upsert_memory(
 
     # Tries to update the memory bank
     async with InterceptedHTTPClient(
-        source={"source": "mcp", "tool": "memory"},
+        source={
+            "source": "mcp",
+            "tool": "memory",
+            "function": "upsert_memory",
+        },
         timeout=120.0,
         free_text_fields=_CAMPOS_DO_MEMORY_BANK,
         report_endpoint=report_endpoint,

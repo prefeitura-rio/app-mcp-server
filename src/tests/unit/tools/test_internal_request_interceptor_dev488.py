@@ -7,20 +7,21 @@ no `input_body`: a `ChaveAcesso` da PGM (obtenção do token), o token Bearer
 emitido pela PGM e o `data` da consulta (CPF, CDA, execução fiscal, guia). O
 `@interceptor` de `pgm_api`, por onde a mesma falha sobe, copiava o `data`. A
 redação por padrão do interceptor não reconhece credencial nem o formato de
-CDA, execução fiscal ou guia.
+CDA, execução fiscal ou guia. Desde o CHATR-495 o `internal_request` não
+reporta: cada falha gera um alerta só, o do `pgm_api`.
 
 Invariantes cobertos aqui, sempre com o `internal_request` e o
 `InterceptedHTTPClient` reais, o envio real ao interceptor e conferindo todos
 os reports que saem:
 - nas falhas do caso do CHATR-297 (HTML de 504 e JSON inválido), de timeout e
-  de conexão, na obtenção do token e na consulta, nenhum report leva a chave, o
-  token nem os dados do contribuinte;
-- o report do `internal_request` leva a URL, o método e a forma de
-  `request_kwargs` (nomes de campos e de cabeçalhos e contagens); o de
-  `pgm_api` leva `resumir_parametros_pgm(data)`;
+  de conexão, na obtenção do token e na consulta, sai exatamente um report, do
+  `pgm_api`, sem a chave, o token nem os dados do contribuinte;
+- o report leva `resumir_parametros_pgm(data)`, a fase (token ou consulta) e a
+  duração;
 - o fluxo não muda: a requisição de saída continua com a chave, o token e os
   dados, e a exceção (ou o retorno de indisponibilidade) é o mesmo de antes;
-- extrator que falha cai no nome e no tipo dos argumentos, sem valor.
+- extrator que falha deixa o report sem o resumo, nunca com o valor, e não troca
+  a resposta ao cidadão nem a exceção.
 """
 
 import json
@@ -29,7 +30,7 @@ import httpx
 import pytest
 
 from src.config import env
-from src.tools import divida_ativa, utils
+from src.tools import divida_ativa
 from src.utils import error_interceptor
 
 # Capturado no import, antes do fixture autouse `block_real_error_interceptor`
@@ -138,36 +139,22 @@ def _payloads(transport: _CapturingTransport) -> list:
     return payloads
 
 
-def _report_da_funcao(payloads: list, funcao: str) -> dict:
-    encontrados = [p for p in payloads if f"function={funcao}" in p["flowname"]]
-    assert len(encontrados) == 1, [p["flowname"] for p in payloads]
-    return encontrados[0]
+def _report_do_pgm_api(transport: _CapturingTransport) -> dict:
+    """O único report da falha."""
+    (report,) = _payloads(transport)
+    assert report["flowname"] == ("source=mcp | tool=divida_ativa | function=pgm_api")
+    return report
 
 
-FORMA_DO_TOKEN = {
-    "url": f"{PGM_URL}/security/token",
-    "method": "POST",
-    "request_kwargs": {
-        "verify": False,
-        "headers": {"campos": []},
-        "data": {"campos": ["ChaveAcesso", "Consumidor", "grant_type"]},
-    },
-}
+def _assert_report(transport: _CapturingTransport, fase: str, status: int) -> dict:
+    report = _report_do_pgm_api(transport)
+    corpo = json.loads(report["input_body"])
+    assert corpo.pop("duracao_s") >= 0
+    assert corpo == {**RESUMO_DO_PGM_API, "fase": fase}
+    assert report["http_status_code"] == status
+    assert f"fase {fase}" in report["error_response"]
+    return report
 
-FORMA_DA_CONSULTA = {
-    "url": f"{PGM_URL}/{ENDPOINT}",
-    "method": "POST",
-    "request_kwargs": {
-        "verify": False,
-        "headers": {"campos": ["Authorization"]},
-        "data": {
-            "campos": ["cdas", "cpfCnpj", "efs", "guias", "origem_solicitação"],
-            "qtd_cdas": 1,
-            "qtd_efs": 1,
-            "qtd_guias": 1,
-        },
-    },
-}
 
 RESUMO_DO_PGM_API = {
     "endpoint": ENDPOINT,
@@ -219,10 +206,8 @@ async def test_html_de_504_no_token_nao_envia_a_chave_de_acesso(transport):
     assert "temporariamente indisponível" in resultado["motivos"]
     _assert_requisicoes_de_saida_intactas(transport, 1)
 
-    payloads = _payloads(transport)
-    report = _report_da_funcao(payloads, "internal_request")
-    assert json.loads(report["input_body"]) == FORMA_DO_TOKEN
-    assert "TimeoutError" in report["api_endpoint"]
+    report = _assert_report(transport, "token", 408)
+    assert report["api_endpoint"] == "internal://TimeoutError"
 
 
 @pytest.mark.asyncio
@@ -233,14 +218,7 @@ async def test_json_invalido_no_token_nao_envia_a_chave_de_acesso(transport):
         await _chamar_pgm_api()
 
     _assert_requisicoes_de_saida_intactas(transport, 1)
-    payloads = _payloads(transport)
-    assert json.loads(
-        _report_da_funcao(payloads, "internal_request")["input_body"]
-    ) == (FORMA_DO_TOKEN)
-    assert (
-        json.loads(_report_da_funcao(payloads, "pgm_api")["input_body"])
-        == RESUMO_DO_PGM_API
-    )
+    _assert_report(transport, "token", 0)
 
 
 # ---------------------------------------------------------------------------
@@ -256,32 +234,20 @@ async def test_html_de_504_na_consulta_nao_envia_token_nem_contribuinte(transpor
 
     assert resultado["erro"] is True
     _assert_requisicoes_de_saida_intactas(transport, 2)
-    report = _report_da_funcao(_payloads(transport), "internal_request")
-    assert json.loads(report["input_body"]) == FORMA_DA_CONSULTA
+    _assert_report(transport, "consulta", 408)
 
 
 @pytest.mark.asyncio
 async def test_json_invalido_na_consulta_nao_envia_token_nem_contribuinte(
     transport,
 ):
-    """A falha sobe pelos dois decorators: o do `internal_request` e o do
-    `pgm_api`. Nenhum dos dois leva o token nem o `data`."""
     transport.respostas = [RESPOSTA_DO_TOKEN, HTML_502_SEM_TIMEOUT]
 
     with pytest.raises(json.JSONDecodeError):
         await _chamar_pgm_api()
 
     _assert_requisicoes_de_saida_intactas(transport, 2)
-    payloads = _payloads(transport)
-    assert len(payloads) == 2
-    assert (
-        json.loads(_report_da_funcao(payloads, "internal_request")["input_body"])
-        == FORMA_DA_CONSULTA
-    )
-    assert (
-        json.loads(_report_da_funcao(payloads, "pgm_api")["input_body"])
-        == RESUMO_DO_PGM_API
-    )
+    _assert_report(transport, "consulta", 0)
 
 
 @pytest.mark.asyncio
@@ -296,24 +262,14 @@ async def test_json_invalido_na_consulta_nao_envia_token_nem_contribuinte(
 async def test_falha_de_transporte_na_consulta_nao_envia_token_nem_contribuinte(
     transport, falha, tipo
 ):
-    """Além dos dois decorators, o `InterceptedHTTPClient` também reporta: o
-    corpo vai como `content` e não chega ao report dele."""
+    """O caso do incidente de dezembro/2026: uma falha do relay eram 3 alertas."""
     transport.respostas = [RESPOSTA_DO_TOKEN, falha]
 
     with pytest.raises(tipo):
         await _chamar_pgm_api()
 
     _assert_requisicoes_de_saida_intactas(transport, 2)
-    payloads = _payloads(transport)
-    assert len(payloads) == 3
-    assert (
-        json.loads(_report_da_funcao(payloads, "internal_request")["input_body"])
-        == FORMA_DA_CONSULTA
-    )
-    assert (
-        json.loads(_report_da_funcao(payloads, "pgm_api")["input_body"])
-        == RESUMO_DO_PGM_API
-    )
+    _assert_report(transport, "consulta", 0)
 
 
 @pytest.mark.asyncio
@@ -325,42 +281,12 @@ async def test_timeout_na_consulta_nao_envia_token_nem_contribuinte(transport):
     # A mensagem cita "timeout": o `pgm_api` responde indisponibilidade.
     assert resultado["erro"] is True
     _assert_requisicoes_de_saida_intactas(transport, 2)
-    report = _report_da_funcao(_payloads(transport), "internal_request")
-    assert json.loads(report["input_body"]) == FORMA_DA_CONSULTA
+    _assert_report(transport, "consulta", 408)
 
 
 # ---------------------------------------------------------------------------
 # Extratores
 # ---------------------------------------------------------------------------
-
-
-def test_input_body_do_internal_request_por_posicao_e_sem_kwargs():
-    url = f"{PGM_URL}/security/token?apikey={CHAVE_DE_ACESSO}"
-    por_posicao = utils._input_body_do_internal_request(
-        (url, "POST", {"data": {"ChaveAcesso": CHAVE_DE_ACESSO}, "timeout": 30}),
-        {},
-    )
-    assert por_posicao == {
-        "url": f"{PGM_URL}/security/token?apikey=<redacted>",
-        "method": "POST",
-        "request_kwargs": {
-            "data": {"campos": ["ChaveAcesso"]},
-            "timeout": {"tipo": "int"},
-        },
-    }
-
-    so_a_url = utils._input_body_do_internal_request((), {"url": PGM_URL})
-    assert so_a_url == {"url": PGM_URL, "method": "GET", "request_kwargs": None}
-
-    kwargs_estranhos = utils._input_body_do_internal_request(
-        (), {"url": 123, "method": None, "request_kwargs": [CPF, CDA]}
-    )
-    assert kwargs_estranhos == {
-        "url": None,
-        "method": None,
-        "request_kwargs": {"tipo": "lista", "qtd": 2},
-    }
-    assert CPF not in json.dumps(kwargs_estranhos)
 
 
 def test_input_body_do_pgm_api_por_posicao_e_data_ausente():
@@ -385,24 +311,25 @@ def test_input_body_do_pgm_api_por_posicao_e_data_ausente():
 
 
 @pytest.mark.asyncio
-async def test_extrator_que_falha_nao_envia_valor(transport, monkeypatch):
-    """Se o extrator levantar, o decorator manda só o nome e o tipo de cada
-    argumento (DEV-278), nunca o `request_kwargs` cru."""
+@pytest.mark.parametrize(
+    "falha", [httpx.ReadTimeout(""), httpx.ConnectError("proxy recusou a conexão")]
+)
+async def test_extrator_que_falha_nao_envia_valor(transport, monkeypatch, falha):
+    """O report sai sem o resumo, e o desfecho da chamada é o mesmo: a mensagem
+    de indisponibilidade no timeout, a exceção original nas demais."""
 
-    def _forma_que_falha(_valor):
-        raise RuntimeError("falha no resumo")
+    def extrator_que_falha(*_args):
+        raise RuntimeError(f"falha no resumo de {CPF}")
 
-    monkeypatch.setattr(utils, "_forma_do_valor", _forma_que_falha)
-    transport.respostas = [HTML_502_SEM_TIMEOUT]
+    monkeypatch.setattr(divida_ativa, "_input_body_do_pgm_api", extrator_que_falha)
+    transport.respostas = [RESPOSTA_DO_TOKEN, falha]
 
-    with pytest.raises(json.JSONDecodeError):
-        await _chamar_pgm_api()
+    if isinstance(falha, httpx.TimeoutException):
+        assert (await _chamar_pgm_api())["erro"] is True
+    else:
+        with pytest.raises(httpx.ConnectError):
+            await _chamar_pgm_api()
 
-    report = _report_da_funcao(_payloads(transport), "internal_request")
-    assert json.loads(report["input_body"]) == {
-        "url": "str",
-        "method": "str",
-        "request_kwargs": "dict",
-        # Prazo do orçamento da PGM (CHATR-505): só o tipo, como os demais.
-        "timeout": "Timeout",
-    }
+    report = _report_do_pgm_api(transport)
+    assert report["api_endpoint"] == f"internal://{type(falha).__name__}"
+    assert set(json.loads(report["input_body"])) == {"fase", "duracao_s"}

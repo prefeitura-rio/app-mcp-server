@@ -34,7 +34,12 @@ import httpx
 from loguru import logger
 
 from src.middleware.request_context import get_user_id
-from src.utils.error_interceptor import reportar_e_aguardar, send_api_error
+from src.utils.error_interceptor import (
+    _track_interceptor_task,
+    marcar_como_reportada,
+    reportar_e_aguardar,
+    send_api_error,
+)
 from src.utils.pii import (
     CHAVES_CREDENCIAL,
     MARCADOR_CREDENCIAL,
@@ -286,9 +291,14 @@ class InterceptedHTTPClient:
         status_code: int,
         error_message: str,
         traceback_str: Optional[str] = None,
+        erro: Optional[BaseException] = None,
     ) -> None:
-        """Envia erro para o interceptor de forma assíncrona, sem credenciais."""
-        await send_api_error(
+        """Envia erro para o interceptor de forma assíncrona, sem credenciais.
+
+        `erro` é a exceção que vai subir: marcada, não gera outro alerta no
+        `@interceptor` de quem chamou (CHATR-495).
+        """
+        enviado = await send_api_error(
             user_id=self._user_id_do_report(),
             source=self.source,
             api_endpoint=self._report_endpoint(url),
@@ -297,6 +307,8 @@ class InterceptedHTTPClient:
             error_message=redact_text(error_message),
             traceback=redact_text(traceback_str),
         )
+        if erro is not None and enviado:
+            marcar_como_reportada(erro)
 
     def _intercept_error_sync(
         self,
@@ -305,11 +317,12 @@ class InterceptedHTTPClient:
         status_code: int,
         error_message: str,
         traceback_str: Optional[str] = None,
+        erro: Optional[BaseException] = None,
     ) -> None:
         """Envia erro para o interceptor de forma síncrona, sem credenciais."""
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(
+            task = loop.create_task(
                 send_api_error(
                     user_id=self._user_id_do_report(),
                     source=self.source,
@@ -320,11 +333,13 @@ class InterceptedHTTPClient:
                     traceback=redact_text(traceback_str),
                 )
             )
+            _track_interceptor_task(task)
+            enviado = True
         except RuntimeError:
             try:
                 # Fora de uma loop, o `asyncio.run` cancelaria o POST que o
                 # report agenda em background (CHATR-495): espera por ele.
-                asyncio.run(
+                enviado = asyncio.run(
                     reportar_e_aguardar(
                         send_api_error(
                             user_id=self._user_id_do_report(),
@@ -339,6 +354,9 @@ class InterceptedHTTPClient:
                 )
             except Exception as e:
                 logger.warning(f"Falha ao enviar erro para interceptor: {e}")
+                enviado = False
+        if erro is not None and enviado:
+            marcar_como_reportada(erro)
 
     # --- Request methods ---
     async def request(
@@ -391,7 +409,7 @@ class InterceptedHTTPClient:
 
             return response
 
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as e:
             if intercept_errors:
                 await self._intercept_error_async(
                     url=url,
@@ -399,6 +417,7 @@ class InterceptedHTTPClient:
                     status_code=408,
                     error_message="Request timeout",
                     traceback_str=tb.format_exc(),
+                    erro=e,
                 )
             raise
 
@@ -410,6 +429,7 @@ class InterceptedHTTPClient:
                     status_code=0,
                     error_message=f"Connection error: {str(e)}",
                     traceback_str=tb.format_exc(),
+                    erro=e,
                 )
             raise
 
@@ -421,6 +441,7 @@ class InterceptedHTTPClient:
                     status_code=0,
                     error_message=str(e),
                     traceback_str=tb.format_exc(),
+                    erro=e,
                 )
             raise
 
@@ -474,7 +495,7 @@ class InterceptedHTTPClient:
 
             return response
 
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as e:
             if intercept_errors:
                 self._intercept_error_sync(
                     url=url,
@@ -482,6 +503,7 @@ class InterceptedHTTPClient:
                     status_code=408,
                     error_message="Request timeout",
                     traceback_str=tb.format_exc(),
+                    erro=e,
                 )
             raise
 
@@ -493,6 +515,7 @@ class InterceptedHTTPClient:
                     status_code=0,
                     error_message=f"Connection error: {str(e)}",
                     traceback_str=tb.format_exc(),
+                    erro=e,
                 )
             raise
 
@@ -504,6 +527,7 @@ class InterceptedHTTPClient:
                     status_code=0,
                     error_message=str(e),
                     traceback_str=tb.format_exc(),
+                    erro=e,
                 )
             raise
 

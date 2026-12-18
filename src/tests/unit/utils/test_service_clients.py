@@ -88,7 +88,7 @@ async def test_rmi_oauth2_token_manager_and_helpers(monkeypatch, app_context):
         async def __aexit__(self, exc_type, exc, tb):
             return None
 
-        async def post(self, url, data=None, headers=None):
+        async def post(self, url, data=None, headers=None, intercept_errors=True):
             self.calls.append((url, data, headers))
             return FakeResponse(
                 200,
@@ -183,7 +183,7 @@ async def test_rmi_oauth2_request_token_error_paths(monkeypatch):
         async def __aexit__(self, exc_type, exc, tb):
             return None
 
-        async def post(self, url, data=None, headers=None):
+        async def post(self, url, data=None, headers=None, intercept_errors=True):
             if self.side_effect:
                 raise self.side_effect
             return self.response

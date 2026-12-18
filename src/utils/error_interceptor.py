@@ -699,9 +699,44 @@ async def aguardar_no_encerramento(prazo: Optional[float] = None) -> int:
     return restantes
 
 
+# ---------------------------------------------------------------------------
+# Um alerta por falha (CHATR-495)
+# ---------------------------------------------------------------------------
+#
+# A mesma exceção sobe por várias camadas que reportam: o `InterceptedHTTPClient`
+# e um ou mais `@interceptor`. Antes, cada uma mandava o seu alerta. Agora a
+# primeira que reporta marca a exceção, e as de cima a deixam passar.
+
+
 def _ja_reportada(e: BaseException) -> bool:
-    """Falha técnica levantada por `falha_tecnica`, cujo reporte já foi feito."""
+    """A falha já tem alerta, de uma camada de baixo ou de `falha_tecnica`."""
     return getattr(e, JA_REPORTADA, False) is True
+
+
+def marcar_como_reportada(e: BaseException) -> None:
+    """Marca `e` para os `@interceptor` por onde ela ainda vai subir.
+
+    Só depois de o envio ser aceito: se foi recusado (sem configuração, payload
+    que não montou, teto de envios), a camada de cima tenta. Aceito não é
+    entregue: o POST roda em background, e a falha dele só vai ao log.
+    """
+    try:
+        setattr(e, JA_REPORTADA, True)
+    except Exception:
+        # Exceção que não aceita atributo: na pior hipótese sai um alerta a mais.
+        pass
+
+
+def herdar_reporte(nova: Exception, original: BaseException) -> Exception:
+    """`nova` com a marca de `original`, para quem troca a exceção que sobe.
+
+    Uso: `raise herdar_reporte(Exception("..."), e) from None`. A marca não passa
+    sozinha pelo encadeamento (`__context__`) porque uma falha diferente, levantada
+    enquanto se trata a primeira, também aparece encadeada e precisa do seu alerta.
+    """
+    if _ja_reportada(original):
+        marcar_como_reportada(nova)
+    return nova
 
 
 _SIMPLE_ARGUMENT_TYPES = (str, int, float, bool, list, dict, type(None))
@@ -789,6 +824,7 @@ def interceptor(
 
     Este decorator intercepta exceções, envia para o sistema de monitoramento
     e re-levanta a exceção para que o fluxo normal de tratamento de erros continue.
+    Exceção já reportada por uma camada de baixo só é re-levantada (CHATR-495).
 
     Suporta funções sync e async automaticamente.
 
@@ -853,7 +889,8 @@ def interceptor(
                     # `send_error_to_interceptor` já é total; este `try` cobre
                     # o que vem antes dela em `_handle_error`.
                     try:
-                        await _handle_error(func, args, kwargs, e)
+                        if await _handle_error(func, args, kwargs, e):
+                            marcar_como_reportada(e)
                     except Exception as report_error:
                         logger.opt(exception=report_error).warning(
                             "Falha ao reportar ao interceptor."
@@ -872,12 +909,14 @@ def interceptor(
                     loop = asyncio.get_running_loop()
                     task = loop.create_task(_handle_error(func, args, kwargs, e))
                     _track_interceptor_task(task)
+                    marcar_como_reportada(e)
                 except RuntimeError:
                     # Não há event loop rodando, tenta criar um
                     try:
-                        asyncio.run(
+                        if asyncio.run(
                             reportar_e_aguardar(_handle_error(func, args, kwargs, e))
-                        )
+                        ):
+                            marcar_como_reportada(e)
                     except Exception as send_error:
                         # Log silencioso se falhar ao enviar erro
                         logger.opt(exception=send_error).warning(
@@ -885,8 +924,8 @@ def interceptor(
                         )
                 raise
 
-        async def _handle_error(func, args, kwargs, e):
-            """Handler interno para processar e reportar erros."""
+        async def _handle_error(func, args, kwargs, e) -> bool:
+            """Processa e reporta o erro; devolve se o envio foi aceito."""
             # Extrai user_id. O padrão é o do contexto de request, lido aqui, no
             # momento do report ("unknown" fora de uma tool call); o `self.user_id`
             # e o argumento `user_id` nomeado, quando existem, têm precedência.
@@ -923,7 +962,7 @@ def interceptor(
             )
 
             # Reporta o erro com novo formato de dicionário
-            await send_general_error(
+            return await send_general_error(
                 user_id=user_id,
                 source=final_source,
                 error_type=type(e).__name__,

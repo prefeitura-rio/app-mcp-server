@@ -68,7 +68,8 @@ GEOCODE_IPP_HOST = "pgeo3.rio.rj.gov.br"
 
 class _CapturingTransport(httpx.AsyncBaseTransport):
     """Responde ao error interceptor e guarda os envios. A consulta ao geocode
-    do IPP passa pelo `InterceptedHTTPClient` real e falha com `falha_do_ipp`."""
+    do IPP passa pelo `InterceptedHTTPClient` real e falha com `falha_do_ipp`
+    ou, se ela for `None`, recebe uma página HTML no lugar do JSON."""
 
     def __init__(self):
         self.requests = []
@@ -78,6 +79,8 @@ class _CapturingTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request):
         if request.url.host == GEOCODE_IPP_HOST:
             self.consultas_ao_ipp.append(request)
+            if self.falha_do_ipp is None:
+                return httpx.Response(200, text="<html>manutenção</html>")
             raise self.falha_do_ipp
         self.requests.append(request)
         return httpx.Response(200, json={"status": "ok"})
@@ -122,17 +125,24 @@ def _payload_enviado(transport: _CapturingTransport) -> dict:
     return payloads[0]
 
 
-def _reports_da_falha_do_ipp(transport: _CapturingTransport) -> tuple:
-    """Os dois reports da falha do geocode: o do `InterceptedHTTPClient` e o do
-    `@interceptor` de `get_ipp_street_code`, nessa ordem."""
-    payloads = _payloads_enviados(transport)
-    assert len(payloads) == 2
-    do_cliente, do_decorator = payloads
+def _report_da_falha_do_ipp(transport: _CapturingTransport) -> dict:
+    """O report do `InterceptedHTTPClient`, único da falha do geocode: o
+    `@interceptor` de `get_ipp_street_code` não o repete (CHATR-495)."""
+    do_cliente = _payload_enviado(transport)
     assert do_cliente["api_endpoint"] == api_service._GEOCODE_IPP_URL
-    assert "get_ipp_street_code" in do_decorator["flowname"]
-    for payload in payloads:
-        _sem_endereco(payload)
-    return do_cliente, do_decorator
+    assert "function=get_ipp_street_code" in do_cliente["flowname"]
+    _sem_endereco(do_cliente)
+    return do_cliente
+
+
+def _report_do_decorator_do_ipp(transport: _CapturingTransport) -> dict:
+    """O report do `@interceptor` de `get_ipp_street_code`, quando o geocode
+    responde e a falha é depois do cliente HTTP."""
+    do_decorator = _payload_enviado(transport)
+    assert do_decorator["api_endpoint"].startswith("internal://")
+    assert "function=get_ipp_street_code" in do_decorator["flowname"]
+    _sem_endereco(do_decorator)
+    return do_decorator
 
 
 def _sem_endereco(payload: dict) -> None:
@@ -189,21 +199,37 @@ async def test_get_ipp_street_code_por_nome_nao_envia_endereco(
     assert len(transport.consultas_ao_ipp) == 1
     assert "Quimera" in str(transport.consultas_ao_ipp[0].url)
 
-    do_cliente, do_decorator = _reports_da_falha_do_ipp(transport)
-    assert do_cliente["http_status_code"] == status
-    assert "function=get_ipp_street_code" in do_cliente["flowname"]
+    assert _report_da_falha_do_ipp(transport)["http_status_code"] == status
+
+
+@pytest.mark.asyncio
+async def test_get_ipp_street_code_com_resposta_invalida_nao_envia_endereco(transport):
+    transport.falha_do_ipp = None
+
+    with pytest.raises(json.JSONDecodeError):
+        await api_service.AddressAPIService().get_ipp_street_code(
+            logradouro_nome=LOGRADOURO_GOOGLE,
+            logradouro_nome_ipp=LOGRADOURO_IPP,
+            bairro_nome_ipp=BAIRRO_IPP,
+            latitude=LATITUDE,
+            longitude=LONGITUDE,
+            bairro_google=BAIRRO_GOOGLE,
+        )
+
+    do_decorator = _report_do_decorator_do_ipp(transport)
     _assert_input_body_do_ipp(json.loads(do_decorator["input_body"]), BAIRRO_GOOGLE)
-    assert ERRO_DO_IPP in do_decorator["error_response"]
 
 
 @pytest.mark.asyncio
 async def test_get_ipp_street_code_por_posicao_nao_envia_endereco(transport):
-    with pytest.raises(httpx.ConnectError):
+    transport.falha_do_ipp = None
+
+    with pytest.raises(json.JSONDecodeError):
         await api_service.AddressAPIService().get_ipp_street_code(
             LOGRADOURO_GOOGLE, LOGRADOURO_IPP, BAIRRO_IPP, LATITUDE, LONGITUDE
         )
 
-    _, do_decorator = _reports_da_falha_do_ipp(transport)
+    do_decorator = _report_do_decorator_do_ipp(transport)
     _assert_input_body_do_ipp(json.loads(do_decorator["input_body"]), None)
 
 
@@ -226,8 +252,8 @@ async def test_get_endereco_info_com_ipp_fora_do_ar_nao_envia_endereco(
     transport, monkeypatch
 ):
     """Caminho de produção (`workflow.py` chama `get_endereco_info` por nome):
-    a falha do geocode do IPP é reportada pelo cliente HTTP e pelo decorator
-    de `get_ipp_street_code`, e `get_endereco_info` devolve a abertura manual."""
+    a falha do geocode do IPP é reportada uma vez, pelo cliente HTTP, e
+    `get_endereco_info` devolve a abertura manual."""
     servico = api_service.AddressAPIService()
     monkeypatch.setattr(
         servico, "get_nearest_logradouro_and_bairro", _localizacao_sintetica
@@ -242,8 +268,7 @@ async def test_get_endereco_info_com_ipp_fora_do_ar_nao_envia_endereco(
 
     assert resultado == {"error": ERRO_DO_IPP, "abertura_manual": True}
     assert len(transport.consultas_ao_ipp) == 1
-    _, do_decorator = _reports_da_falha_do_ipp(transport)
-    _assert_input_body_do_ipp(json.loads(do_decorator["input_body"]), BAIRRO_GOOGLE)
+    _report_da_falha_do_ipp(transport)
 
 
 class _LogQueFalha:

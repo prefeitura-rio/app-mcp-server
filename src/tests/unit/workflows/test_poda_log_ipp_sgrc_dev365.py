@@ -165,7 +165,10 @@ def api_service(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "src.utils.error_interceptor",
-        types.SimpleNamespace(interceptor=lambda *a, **k: lambda f: f),
+        types.SimpleNamespace(
+            interceptor=lambda *a, **k: lambda f: f,
+            herdar_reporte=lambda nova, _original: nova,
+        ),
     )
     monkeypatch.setitem(
         sys.modules,

@@ -286,15 +286,14 @@ async def test_google_fora_nao_envia_endereco(transport, google, falha, status):
     query = parse_qs(google.consultas[0].url.query.decode("utf-8"))
     assert query["address"] == [ENDERECO_CONSULTADO]
 
-    do_cliente, do_decorator = _payloads_enviados(transport)
+    # Um alerta só: o `@interceptor` de cima não repete o do cliente (CHATR-495).
+    (do_cliente,) = _payloads_enviados(transport)
     assert "function=get_coords_from_google_maps_api" in do_cliente["flowname"]
     assert do_cliente["api_endpoint"] == equipments_utils.env.GOOGLE_MAPS_API_URL
     assert do_cliente["http_status_code"] == status
     corpo = json.loads(do_cliente["input_body"])
     assert corpo["address"] == resumir_texto_livre(ENDERECO_CONSULTADO)
     assert equipments_utils.env.GOOGLE_MAPS_API_KEY not in json.dumps(do_cliente)
-
-    _assert_report_do_decorator(do_decorator, None)
 
 
 @pytest.mark.asyncio
