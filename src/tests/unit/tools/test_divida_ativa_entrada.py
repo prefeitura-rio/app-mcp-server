@@ -20,6 +20,21 @@ MODULE_PATH = PROJECT_ROOT / "src" / "tools" / "divida_ativa.py"
 TEXTO_INTERNO = "segredo-interno-da-dependencia"
 
 
+def _pgm_token_sem_cache() -> types.SimpleNamespace:
+    async def obter_token(consumidor, buscar, *, recusado=None):
+        resposta = await buscar()
+        if not isinstance(resposta, dict) or "access_token" not in resposta:
+            raise Exception("Failed to get PGM access token")
+        return resposta["access_token"], False
+
+    async def invalidar_token(consumidor, token):
+        return None
+
+    return types.SimpleNamespace(
+        obter_token=obter_token, invalidar_token=invalidar_token
+    )
+
+
 @pytest.fixture
 def divida_module(monkeypatch):
     """Carrega `divida_ativa.py` isolado, como em `test_divida_ativa.py`."""
@@ -49,6 +64,9 @@ def divida_module(monkeypatch):
         "src.tools.utils",
         types.SimpleNamespace(internal_request=None),
     )
+    # Sem o cache do token (CHATR-496): o token é sempre pedido, como antes.
+    # O cache tem testes próprios em `test_pgm_token_chatr496.py`.
+    monkeypatch.setitem(sys.modules, "src.tools.pgm_token", _pgm_token_sem_cache())
 
     spec = importlib.util.spec_from_file_location(
         "test_divida_ativa_entrada_module", MODULE_PATH

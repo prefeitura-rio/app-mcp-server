@@ -1,4 +1,5 @@
 import ast
+import json
 import re
 import time
 import asyncio
@@ -9,6 +10,7 @@ import httpx
 from opentelemetry import trace
 
 
+from src.tools.pgm_token import invalidar_token, obter_token
 from src.tools.utils import internal_request
 from src.tools.valores_pagamento import valor_brl_para_numero, valor_da_guia
 from src.utils.log import logger
@@ -22,6 +24,40 @@ _PGM_FOLGA_S = 2.0
 
 
 _NUMEROS = re.compile(r"\d+")
+
+# Endpoints da PGM que só leem. Só neles repetir a chamada é sempre seguro: os
+# demais emitem guia, e repetir por engano emitiria duas.
+_ENDPOINTS_DE_CONSULTA = frozenset({"v2/cdas/dividas-contribuinte"})
+
+# Recusa padrão do ASP.NET, dada antes de a chamada chegar ao controller.
+_RECUSA_PADRAO = {"Message": "Authorization has been denied for this request."}
+
+_FALHA_DE_REDE = re.compile(r"time[d -]*out|connect|conex[ãa]o", re.IGNORECASE)
+_FALA_DO_TOKEN = re.compile(
+    r"\btoken\b|unauthori[sz]ed|authorization has been denied|n[ãa]o autorizad",
+    re.IGNORECASE,
+)
+
+
+def token_sob_suspeita(resposta: Any) -> bool:
+    """
+    A resposta pode ser uma recusa do token que veio do cache (CHATR-496)?
+
+    O relay não repassa um formato conhecido para o 401/403 da PGM, então vale
+    o contrário do contrato: só a resposta com `success` é da PGM de verdade, e
+    qualquer outra (vazia, texto, lista, dict sem `success`) põe o token sob
+    suspeita. Suspeitar à toa custa um pedido de token; não suspeitar deixaria
+    um token revogado no cache até o TTL, e a resposta vazia viraria "sem
+    débitos". Ficam de fora as falhas de rede do relay, que nada dizem do token.
+    """
+    if not isinstance(resposta, dict):
+        return True
+    if resposta.get("success"):
+        return False
+    texto = " ".join(str(valor) for valor in resposta.values())
+    if "success" in resposta:
+        return bool(_FALA_DO_TOKEN.search(texto))
+    return not _FALHA_DE_REDE.search(texto)
 
 
 def modelo_da_mensagem_pgm(mensagem: Any) -> str:
@@ -247,8 +283,9 @@ async def pgm_api(
         return httpx.Timeout(segundos, connect=min(_PGM_CONNECT_TIMEOUT_S, segundos))
 
     try:
-        async with asyncio.timeout(env.PGM_TOTAL_BUDGET_SECONDS + _PGM_FOLGA_S):
-            auth_response = await internal_request(
+
+        async def pedir_token() -> Any:
+            return await internal_request(
                 url=f"{env.CHATBOT_PGM_API_URL}/security/token",
                 method="POST",
                 request_kwargs={
@@ -263,23 +300,60 @@ async def pgm_api(
                 timeout=prazo_restante(env.PGM_TOKEN_TIMEOUT_SECONDS),
             )
 
-            if "access_token" not in auth_response:
-                raise Exception("Failed to get PGM access token")
-
-            token = f"Bearer {auth_response['access_token']}"
-            logger.info("Token de autenticação obtido com sucesso")
-
-            fase = "consulta"
-            response = await internal_request(
+        async def chamar(access_token: str) -> Any:
+            return await internal_request(
                 url=f"{env.CHATBOT_PGM_API_URL}/{endpoint}",
                 method="POST",
                 request_kwargs={
                     "verify": False,
-                    "headers": {"Authorization": token},
+                    "headers": {"Authorization": f"Bearer {access_token}"},
                     "data": data,
                 },
                 timeout=prazo_restante(),
             )
+
+        async with asyncio.timeout(env.PGM_TOTAL_BUDGET_SECONDS + _PGM_FOLGA_S):
+            # O token vem do cache no Redis quando ainda vale (CHATR-496).
+            access_token, do_cache = await obter_token(consumidor, pedir_token)
+            logger.info(
+                "Token de autenticação obtido com sucesso"
+                + (" (cache)" if do_cache else "")
+            )
+
+            fase = "consulta"
+            corpo_invalido: Optional[ValueError] = None
+            try:
+                response = await chamar(access_token)
+            except json.JSONDecodeError as erro:
+                # Corpo que não é JSON (ex.: a página HTML de um 401).
+                if not do_cache:
+                    raise
+                response, corpo_invalido = None, erro
+
+            if do_cache and token_sob_suspeita(response):
+                await invalidar_token(consumidor, access_token)
+                repetir = (
+                    endpoint in _ENDPOINTS_DE_CONSULTA or response == _RECUSA_PADRAO
+                )
+                logger.warning(
+                    {
+                        "event": "pgm_token_sob_suspeita",
+                        "endpoint": endpoint,
+                        "consumidor": consumidor,
+                        "repetir": repetir,
+                        "resposta": resumir_resposta_pgm(response),
+                    }
+                )
+                if repetir:
+                    # Uma única vez, com outro token.
+                    fase = "token"
+                    access_token, _ = await obter_token(
+                        consumidor, pedir_token, recusado=access_token
+                    )
+                    fase = "consulta"
+                    response = await chamar(access_token)
+                elif corpo_invalido is not None:
+                    raise corpo_invalido
 
         resumo: Dict[str, Any] = {
             "event": "pgm_api_resposta",

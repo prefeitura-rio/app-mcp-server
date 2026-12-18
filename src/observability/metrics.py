@@ -6,7 +6,7 @@ etapa da configuração falhar, métricas ficam desabilitadas e a aplicação
 continua funcionando normalmente (nenhuma exceção propaga daqui).
 
 O estado mora na classe `Metrics` (CHATR-501, decisão D4 do CHATR-146): se está
-habilitada, se o `setup()` já foi tentado e os cinco instrumentos. A instância
+habilitada, se o `setup()` já foi tentado e os instrumentos. A instância
 do processo (`get_metrics()`) NÃO fica no `AppContext`, pelo mesmo motivo do
 `Tracing`: o `MeterProvider` do OTel é global ao processo e `create_app()` o
 configura no import, antes de o lifespan existir e de trocar o contexto — o
@@ -23,6 +23,9 @@ FECHADO e pequeno de valores possíveis:
   `src/app.py`; nunca o payload/argumentos da chamada).
 - `status`: `"success"` ou `"error"` (2 valores).
 - `dependency.name`: hoje só `"redis"`.
+- `pgm.token.resultado`: o que o cache do token da PGM fez (CHATR-496):
+  `hit`, `miss`, `refresh`, `invalidated` ou `redis_error` (5 valores).
+- `pgm.consumidor`: o consumidor da PGM, constante do código (3 valores).
 
 Nenhum atributo carrega `user_id`, CPF, ID de sessão, prompt do usuário, URL
 ou texto de exceção — para isso já existe `/health/detail`
@@ -46,12 +49,15 @@ from src.utils.log import logger
 
 _METER_NAME = "app-mcp-server"
 
+# Do `hit` no Redis (milissegundos) ao teto do pedido de token (15 s).
+_LIMITES_DO_TOKEN_PGM_S = (0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 1.5, 2, 3, 5, 10, 15)
+
 
 class Metrics:
     """Estado, configuração e gravação das métricas OTel do processo.
 
     `enabled` diz se as métricas foram configuradas com sucesso; a configuração
-    já ter sido tentada é o que torna `setup()` idempotente. Os cinco
+    já ter sido tentada é o que torna `setup()` idempotente. Os
     instrumentos são atributos da instância e só existem depois de ativada.
 
     `Metrics(provider=...)` cria uma instância já ativa a partir de um
@@ -69,6 +75,8 @@ class Metrics:
         self._tool_calls_active: Optional[UpDownCounter] = None
         self._dependency_duration: Optional[Histogram] = None
         self._dependency_errors_total: Optional[Counter] = None
+        self._pgm_token_total: Optional[Counter] = None
+        self._pgm_token_duration: Optional[Histogram] = None
 
         if provider is not None:
             self._activate(provider)
@@ -118,6 +126,18 @@ class Metrics:
             "mcp.dependency.errors",
             unit="1",
             description="Falhas de chamadas a dependências internas, por nome.",
+        )
+        self._pgm_token_total = meter.create_counter(
+            "mcp.pgm.token",
+            unit="1",
+            description="Obtenções do token da PGM, por resultado do cache.",
+        )
+        self._pgm_token_duration = meter.create_histogram(
+            "mcp.pgm.token.duration",
+            unit="s",
+            description="Tempo para obter o token da PGM (cache ou pedido).",
+            # Os limites padrão (0, 5, 10...) poriam cache e pedido no mesmo balde.
+            explicit_bucket_boundaries_advisory=_LIMITES_DO_TOKEN_PGM_S,
         )
         self._enabled = True
 
@@ -241,6 +261,26 @@ class Metrics:
         )
         if not success:
             error_counter.add(1, {"dependency.name": dependency})
+
+    def record_pgm_token(
+        self,
+        resultado: str,
+        *,
+        consumidor: str,
+        duracao_s: Optional[float] = None,
+    ) -> None:
+        """Registra o que o cache do token da PGM fez (CHATR-496).
+
+        `duracao_s` só no `hit` e no `refresh`, quando o token foi entregue.
+        """
+        counter = self._pgm_token_total
+        histogram = self._pgm_token_duration
+        if counter is None or histogram is None:
+            return
+        attrs = {"pgm.token.resultado": resultado, "pgm.consumidor": consumidor}
+        counter.add(1, attrs)
+        if duracao_s is not None:
+            histogram.record(duracao_s, attrs)
 
 
 # Instância do processo: o `MeterProvider` do OTel também é um só por processo.
