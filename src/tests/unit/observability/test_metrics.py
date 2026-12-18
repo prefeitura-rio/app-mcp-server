@@ -442,3 +442,37 @@ def test_setup_metrics_delega_a_instancia_do_processo(monkeypatch, instancia):
     assert metrics.setup_metrics() is True
     assert metrics.is_metrics_enabled() is True
     assert instancia.enabled is True
+
+
+# ---------------------------------------------------------------------------
+# Cache do token da PGM (CHATR-496)
+# ---------------------------------------------------------------------------
+
+
+def test_token_da_pgm_conta_por_resultado_e_mede_so_quando_entrega(ativa, leitor):
+    ativa.record_pgm_token("miss", consumidor="consultar-dividas-contribuinte")
+    ativa.record_pgm_token(
+        "refresh", consumidor="consultar-dividas-contribuinte", duracao_s=1.2
+    )
+    ativa.record_pgm_token(
+        "hit", consumidor="consultar-dividas-contribuinte", duracao_s=0.01
+    )
+
+    contagem = {
+        p.attributes["pgm.token.resultado"]: p.value
+        for p in _data_points(leitor, "mcp.pgm.token")
+    }
+    assert contagem == {"miss": 1, "refresh": 1, "hit": 1}
+
+    duracoes = _data_points(leitor, "mcp.pgm.token.duration")
+    assert {p.attributes["pgm.token.resultado"] for p in duracoes} == {
+        "refresh",
+        "hit",
+    }
+    for ponto in _data_points(leitor, "mcp.pgm.token") + duracoes:
+        assert set(ponto.attributes) == {"pgm.token.resultado", "pgm.consumidor"}
+
+
+def test_token_da_pgm_sem_configuracao_nao_levanta(instancia):
+    instancia.record_pgm_token("hit", consumidor="x", duracao_s=0.1)
+    assert instancia.enabled is False
