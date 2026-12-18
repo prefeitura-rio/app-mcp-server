@@ -73,6 +73,7 @@ KEYCLOAK_JWKS_URI=https://auth-idrio.apps.rio.gov.br/auth/realms/idrio_cidadao/p
 
 - O token é validado só contra o realm do seu próprio `iss`. O de um realm nunca é avaliado com as chaves do outro.
 - `KEYCLOAK_TRUSTED_CLIENTS` vale para todos os realms. Com dois realms aceitos, quem administra qualquer um deles pode criar um client com um `client_id` da allowlist. Por isso a janela com os dois deve ser curta: tirar o realm antigo assim que o cliente virar.
+- O passo a passo da troca, com conferência e rollback de cada etapa, está em [docs/runbooks/migracao-de-issuer-do-keycloak.md](docs/runbooks/migracao-de-issuer-do-keycloak.md).
 - No startup, o servidor loga os issuers aceitos.
 - Listas com quantidades diferentes, entrada vazia ou issuer repetido desligam o JWT **de todos os realms**, inclusive o que já funcionava. O startup loga o motivo como ERROR e o check `keycloak_jwks` fica DOWN com "configuração inválida". Confira as duas listas antes de salvar no Infisical.
 - O check `keycloak_jwks` do `/health/detail` sonda o JWKS de cada realm e cita o host que falhou.
