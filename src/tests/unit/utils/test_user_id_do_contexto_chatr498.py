@@ -302,12 +302,10 @@ def test_source_do_cliente_e_so_por_nome():
 # Todos os sites de produção: nenhum repassa o usuário da request
 # ---------------------------------------------------------------------------
 
-# Rótulos que NÃO são o usuário da request e por isso ficam: o refresh do token
-# OAuth2 é do processo ("system") e o line-up do Rock in Rio é do sistema
-# ("sistema"). Qualquer outro `user_id=` num `InterceptedHTTPClient` volta a
-# repassar à mão o que o contexto já tem.
+# Rótulo que NÃO é o usuário da request e por isso fica: o line-up do Rock in Rio
+# é do sistema ("sistema"). Qualquer outro `user_id=` num `InterceptedHTTPClient`
+# volta a repassar à mão o que o contexto já tem.
 ROTULOS_PERMITIDOS = {
-    "src/utils/rmi_oauth2.py": "system",
     "src/tools/rock_in_rio/scraper.py": "sistema",
 }
 RAIZ_DO_SRC = Path(__file__).resolve().parents[3]
@@ -486,7 +484,9 @@ def test_equipments_fora_de_uma_request_segue_unknown(monkeypatch, reportados):
 
 
 @pytest.mark.asyncio
-async def test_internal_request_reporta_o_usuario_da_request(monkeypatch, reportados):
+async def test_internal_request_nao_reporta_por_conta_propria(monkeypatch, reportados):
+    """Quem chama reporta: o `pgm_api`, com o usuário da request (CHATR-495);
+    o teste disso é o da dívida ativa no CHATR-502."""
     monkeypatch.setattr(
         tools_utils_mod,
         "InterceptedHTTPClient",
@@ -497,8 +497,7 @@ async def test_internal_request_reporta_o_usuario_da_request(monkeypatch, report
         with pytest.raises(httpx.ConnectError):
             await tools_utils_mod.internal_request(URL)
 
-    # O do cliente e o do @interceptor de `internal_request`
-    assert reportados() == [USUARIO_A, USUARIO_A]
+    assert reportados() == []
 
 
 @pytest.mark.asyncio
@@ -521,13 +520,14 @@ async def test_geocodificacao_do_cor_alert_reporta_o_usuario_da_request(
 
 
 # ---------------------------------------------------------------------------
-# Cliente do OAuth2TokenManager: o rótulo "system" fica
+# OAuth2TokenManager: o alerta leva o usuário da request que o provocou
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_cliente_do_oauth2_mantem_o_rotulo_system(monkeypatch, reportados):
-    """O refresh do token é do processo, não da request que o provocou."""
+async def test_token_do_oauth2_reporta_o_usuario_da_request(monkeypatch, reportados):
+    """O cliente levava o rótulo "system", mas a falha é um alerta só, o do
+    `@interceptor` (CHATR-495), e ele diz quem ficou sem resposta."""
     monkeypatch.setattr(
         rmi_oauth2_mod, "RMI_OAUTH_ISSUER", "https://sso.sintetico.local"
     )
@@ -543,9 +543,7 @@ async def test_cliente_do_oauth2_mantem_o_rotulo_system(monkeypatch, reportados)
         with pytest.raises(Exception):
             await rmi_oauth2_mod.OAuth2TokenManager()._request_token()
 
-    # [0] é o report do cliente (rótulo explícito); o do @interceptor de
-    # `_request_token`, que não tem `extract_user_id`, leva o usuário da request.
-    assert reportados()[0] == "system"
+    assert reportados() == [USUARIO_A]
 
 
 # ---------------------------------------------------------------------------

@@ -131,9 +131,11 @@ def _payloads_sem_dado_do_cidadao(transport: _CapturingTransport) -> list:
 
 
 def _report_do_client(payloads: list) -> dict:
-    reports = [p for p in payloads if p["api_endpoint"].startswith("http")]
-    assert len(reports) == 1
-    return reports[0]
+    # Só o do cliente: o `@interceptor` de cima não o repete (CHATR-495).
+    (report,) = payloads
+    assert report["api_endpoint"].startswith("http")
+    assert "function=get_memories" in report["flowname"]
+    return report
 
 
 def _report_do_decorator(payloads: list) -> dict:
@@ -168,9 +170,6 @@ async def test_api_fora_com_nome_nao_envia_nome_nem_user_id(
     # ...e nenhum report ao interceptor leva um nem outro.
     payloads = _payloads_sem_dado_do_cidadao(interceptor_externo)
     assert _report_do_client(payloads)["api_endpoint"] == ENDPOINT_COM_NOME
-    assert json.loads(_report_do_decorator(payloads)["input_body"]) == {
-        "memory_name": resumir_texto_livre(MEMORIA_NOME)
-    }
 
 
 @pytest.mark.asyncio
@@ -186,9 +185,6 @@ async def test_api_fora_com_nome_por_keyword(
 
     payloads = _payloads_sem_dado_do_cidadao(interceptor_externo)
     assert _report_do_client(payloads)["api_endpoint"] == ENDPOINT_COM_NOME
-    assert json.loads(_report_do_decorator(payloads)["input_body"]) == {
-        "memory_name": resumir_texto_livre(MEMORIA_NOME)
-    }
 
 
 @pytest.mark.asyncio
@@ -206,9 +202,6 @@ async def test_api_fora_sem_nome_nao_envia_user_id(
     ]
     payloads = _payloads_sem_dado_do_cidadao(interceptor_externo)
     assert _report_do_client(payloads)["api_endpoint"] == ENDPOINT_SEM_NOME
-    assert json.loads(_report_do_decorator(payloads)["input_body"]) == {
-        "memory_name": resumir_texto_livre(None)
-    }
 
 
 @pytest.mark.asyncio

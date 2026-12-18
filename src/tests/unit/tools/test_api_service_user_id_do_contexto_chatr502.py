@@ -138,9 +138,8 @@ async def test_divida_ativa_reporta_o_usuario_da_request(pgm_fora_do_ar, reporta
 
     # O serviço foi mesmo exercitado e a falha não derrubou o workflow
     assert estado.agent_response is not None
-    # O do cliente HTTP e os dos `@interceptor` da tool e do `internal_request`
-    assert len(reportados()) >= 2
-    assert set(reportados()) == {USUARIO}
+    # Um alerta só, o do `pgm_api` (CHATR-495)
+    assert reportados() == [USUARIO]
 
 
 @pytest.mark.asyncio
@@ -155,8 +154,7 @@ async def test_divida_ativa_fora_de_uma_request_reporta_unknown(
         {"cpf_cnpj": IDENTIFICADOR_DA_CONSULTA},
     )
 
-    assert len(reportados()) >= 2
-    assert set(reportados()) == {"unknown"}
+    assert reportados() == ["unknown"]
 
 
 # ---------------------------------------------------------------------------

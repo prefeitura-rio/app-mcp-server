@@ -129,9 +129,11 @@ def _payloads_sem_user_id(transport: _CapturingTransport) -> list:
 
 
 def _report_do_client(payloads: list) -> dict:
-    reports = [p for p in payloads if p["api_endpoint"].startswith("http")]
-    assert len(reports) == 1
-    return reports[0]
+    # Só o do cliente: o `@interceptor` de cima não o repete (CHATR-495).
+    (report,) = payloads
+    assert report["api_endpoint"].startswith("http")
+    assert "function=upsert_memory" in report["flowname"]
+    return report
 
 
 def _report_do_decorator(payloads: list) -> dict:
@@ -173,7 +175,6 @@ async def test_put_com_api_fora_nao_envia_user_id(
     # ...e nenhum report ao interceptor o leva.
     payloads = _payloads_sem_user_id(interceptor_externo)
     assert _report_do_client(payloads)["api_endpoint"] == ENDPOINT
-    _report_do_decorator(payloads)
 
 
 @pytest.mark.asyncio
@@ -197,7 +198,6 @@ async def test_post_apos_404_com_api_fora_nao_envia_user_id(
     report = _report_do_client(payloads)
     assert report["api_endpoint"] == ENDPOINT
     assert "HTTPStatusError" not in report["error_response"]
-    assert "HTTPStatusError" not in _report_do_decorator(payloads)["error_response"]
 
 
 @pytest.mark.asyncio

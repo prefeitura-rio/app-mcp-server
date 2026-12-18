@@ -63,7 +63,6 @@ class OAuth2TokenManager:
 
         try:
             async with InterceptedHTTPClient(
-                user_id="system",
                 source={"source": "mcp", "tool": "oauth2"},
                 timeout=30.0,
             ) as client:
@@ -71,6 +70,9 @@ class OAuth2TokenManager:
                     token_url,
                     data=data,
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    # Quem reporta é o `@interceptor` acima: um alerta só, com a
+                    # função e o usuário afetado (CHATR-495).
+                    intercept_errors=False,
                 )
                 if response.status_code != 200:
                     error_text = response.text

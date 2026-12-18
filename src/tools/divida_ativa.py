@@ -3,6 +3,7 @@ import json
 import re
 import time
 import asyncio
+import traceback
 from functools import wraps
 from typing import Dict, Any, List, Optional
 
@@ -13,8 +14,13 @@ from opentelemetry import trace
 from src.tools.pgm_token import invalidar_token, obter_token
 from src.tools.utils import internal_request
 from src.tools.valores_pagamento import valor_brl_para_numero, valor_da_guia
+from src.middleware.request_context import get_user_id
 from src.utils.log import logger
-from src.utils.error_interceptor import interceptor
+from src.utils.error_interceptor import (
+    interceptor,
+    marcar_como_reportada,
+    send_general_error,
+)
 from src.config import env
 
 # Prazo de conexão ao relay dentro do orçamento da PGM (CHATR-505), e a folga da
@@ -244,6 +250,48 @@ def _input_body_do_pgm_api(args: tuple, kwargs: dict) -> Dict[str, Any]:
     }
 
 
+async def _reportar_falha_da_pgm(
+    erro: Exception,
+    requisicao: tuple,
+    fase: str,
+    duracao_s: float,
+    http_status_code: int = 0,
+) -> None:
+    """
+    Reporta ao error interceptor a falha do `pgm_api`, com a fase e a duração.
+
+    É o único alerta da falha (CHATR-495): o `internal_request` não reporta, e o
+    `@interceptor` do `pgm_api` não vê o timeout, que sai como resposta de
+    indisponibilidade, nem sabe a fase. `requisicao` são os argumentos do
+    `pgm_api`; deles vai só o resumo (`_input_body_do_pgm_api`). Nunca levanta:
+    é chamada no caminho da resposta ao cidadão.
+    """
+    try:
+        input_body = _input_body_do_pgm_api(requisicao, {})
+    except Exception as falha:
+        # Só o tipo: a mensagem pode trazer o valor que se quis esconder.
+        logger.error(
+            f"Resumo da requisição à PGM falhou ({type(falha).__name__}); o "
+            "report vai sem ele."
+        )
+        input_body = {}
+    enviado = await send_general_error(
+        user_id=get_user_id(),
+        source={"source": "mcp", "tool": "divida_ativa", "function": "pgm_api"},
+        error_type=type(erro).__name__,
+        error_message=(
+            f"Falha na PGM (fase {fase}, {duracao_s}s): "
+            f"{str(erro) or type(erro).__name__}"
+        ),
+        traceback=traceback.format_exc(),
+        http_status_code=http_status_code,
+        input_body={**input_body, "fase": fase, "duracao_s": duracao_s},
+    )
+    if enviado:
+        marcar_como_reportada(erro)
+
+
+# O `@interceptor` só reporta se `_reportar_falha_da_pgm` não conseguiu enviar.
 @interceptor(
     source={"source": "mcp", "tool": "divida_ativa"},
     extract_input_body=_input_body_do_pgm_api,
@@ -269,7 +317,7 @@ async def pgm_api(
         data = {}
     # Orçamento de tempo de token + chamada de negócio (CHATR-505). Cada fase
     # recebe como prazo do httpx o que sobra do orçamento, e o estouro sai como
-    # `httpx.TimeoutException`, reportado uma vez pelo cliente HTTP. O
+    # `httpx.TimeoutException`, reportado uma vez, aqui (CHATR-495). O
     # `asyncio.timeout` com folga é só a rede de segurança para uma resposta
     # que chegue a conta-gotas (o prazo do httpx vale por leitura de socket).
     inicio = time.monotonic()
@@ -420,6 +468,9 @@ async def pgm_api(
         span = trace.get_current_span()
         span.set_attribute("pgm.timeout.fase", fase)
         span.set_attribute("pgm.timeout.duracao_s", duracao_s)
+        await _reportar_falha_da_pgm(
+            e, (endpoint, consumidor, data), fase, duracao_s, http_status_code=408
+        )
         return {
             "erro": True,
             "motivos": "O sistema de dívida ativa está temporariamente indisponível. Por favor, tente novamente em alguns instantes.",
@@ -435,7 +486,15 @@ async def pgm_api(
                 "error_type": type(e).__name__,
             }
         )
-        if "timeout" in str(e).lower():
+        e_timeout = "timeout" in str(e).lower()
+        await _reportar_falha_da_pgm(
+            e,
+            (endpoint, consumidor, data),
+            fase,
+            round(time.monotonic() - inicio, 1),
+            http_status_code=408 if e_timeout else 0,
+        )
+        if e_timeout:
             return {
                 "erro": True,
                 "motivos": "O sistema de dívida ativa está temporariamente indisponível. Por favor, tente novamente em alguns instantes.",

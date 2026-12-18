@@ -8,7 +8,7 @@ import pandas as pd
 from functools import lru_cache
 from src.config import env
 from loguru import logger
-from src.utils.error_interceptor import interceptor
+from src.utils.error_interceptor import herdar_reporte, interceptor
 from src.utils.http_client import InterceptedHTTPClient
 from async_googlemaps import AsyncClient
 from async_googlemaps import exceptions as gmaps_exceptions
@@ -128,7 +128,9 @@ class SGRCAPIService:
             # interceptor: a mensagem da falha da API de cadastro pode trazer o
             # CPF consultado e o nome, e nome sem rótulo nenhuma redação pega
             # (DEV-555).
-            raise Exception(f"Failed to get user info: {type(exc).__name__}") from None
+            raise herdar_reporte(
+                Exception(f"Failed to get user info: {type(exc).__name__}"), exc
+            ) from None
 
 
 class NearestLocation(BaseModel):

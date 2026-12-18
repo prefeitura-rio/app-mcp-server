@@ -303,9 +303,11 @@ def _cliente_google_que_falha(falha: Exception):
 @pytest.mark.parametrize(
     "falha",
     [
-        gmaps_exceptions.TransportError(Exception(ERRO_DO_GOOGLE)),
-        gmaps_exceptions.ApiError("UNKNOWN_ERROR", ERRO_DO_GOOGLE),
-        gmaps_exceptions.Timeout(),
+        # Fábricas: a exceção reportada fica marcada (CHATR-495), e a mesma
+        # instância não serviria aos dois casos de `por_nome`.
+        lambda: gmaps_exceptions.TransportError(Exception(ERRO_DO_GOOGLE)),
+        lambda: gmaps_exceptions.ApiError("UNKNOWN_ERROR", ERRO_DO_GOOGLE),
+        lambda: gmaps_exceptions.Timeout(),
     ],
     ids=["transporte", "api", "timeout"],
 )
@@ -313,6 +315,7 @@ def _cliente_google_que_falha(falha: Exception):
 async def test_google_geolocator_com_google_fora_nao_envia_endereco(
     transport, monkeypatch, falha, por_nome
 ):
+    falha = falha()
     monkeypatch.setattr(api_service, "AsyncClient", _cliente_google_que_falha(falha))
     servico = api_service.AddressAPIService()
 
