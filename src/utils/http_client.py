@@ -34,7 +34,7 @@ import httpx
 from loguru import logger
 
 from src.middleware.request_context import get_user_id
-from src.utils.error_interceptor import send_api_error
+from src.utils.error_interceptor import reportar_e_aguardar, send_api_error
 from src.utils.pii import (
     CHAVES_CREDENCIAL,
     MARCADOR_CREDENCIAL,
@@ -322,15 +322,19 @@ class InterceptedHTTPClient:
             )
         except RuntimeError:
             try:
+                # Fora de uma loop, o `asyncio.run` cancelaria o POST que o
+                # report agenda em background (CHATR-495): espera por ele.
                 asyncio.run(
-                    send_api_error(
-                        user_id=self._user_id_do_report(),
-                        source=self.source,
-                        api_endpoint=self._report_endpoint(url),
-                        request_body=self._report_body(request_body),
-                        status_code=status_code,
-                        error_message=redact_text(error_message),
-                        traceback=redact_text(traceback_str),
+                    reportar_e_aguardar(
+                        send_api_error(
+                            user_id=self._user_id_do_report(),
+                            source=self.source,
+                            api_endpoint=self._report_endpoint(url),
+                            request_body=self._report_body(request_body),
+                            status_code=status_code,
+                            error_message=redact_text(error_message),
+                            traceback=redact_text(traceback_str),
+                        )
                     )
                 )
             except Exception as e:

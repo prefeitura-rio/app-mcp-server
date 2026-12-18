@@ -263,7 +263,16 @@ async def send_error_to_interceptor(
         source: Fonte do erro (padrão: "mcp")
 
     Returns:
-        True se o erro foi enviado com sucesso, False caso contrário
+        True se o envio foi agendado; False se não há configuração, se o
+        payload não pôde ser montado ou se o teto de envios em voo foi
+        atingido. O resultado do POST só aparece no log.
+
+    Não bloqueia quem reporta (CHATR-495): o payload é montado aqui, no
+    contexto da chamada (trace, `user_id`), e só o POST vai para uma task em
+    background, rastreada em `_pending_interceptor_tasks`. Antes, a tool
+    esperava o POST, até 10 s, antes de responder ao cidadão. Quem precisa do
+    POST concluído (teste, `asyncio.run` de chamador síncrono) usa
+    `aguardar_envios_pendentes()`.
 
     Nunca levanta exceção (CHATR-322): falha na montagem do payload ou no
     envio vira `warning` com traceback e retorno `False`. Vários chamadores
@@ -310,8 +319,52 @@ async def send_error_to_interceptor(
         )
         return False
 
+    if not ENVIO_EM_BACKGROUND:
+        return await _postar_no_interceptor(
+            payload, flowname, api_endpoint, http_status_code
+        )
+
+    if len(_pending_interceptor_tasks) >= MAX_ENVIOS_EM_VOO:
+        # Num incidente com o interceptor lento, cada falha abriria mais uma
+        # task de até 10 s. Acima do teto o report é descartado, com log.
+        logger.warning(
+            f"⚠️ Report ao interceptor descartado: {MAX_ENVIOS_EM_VOO} envios "
+            f"já em andamento. Flow: {flowname}"
+        )
+        return False
+
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        task = asyncio.get_running_loop().create_task(
+            _postar_no_interceptor(payload, flowname, api_endpoint, http_status_code),
+            name="error-interceptor-post",
+        )
+    except Exception:
+        logger.opt(exception=True).warning(
+            f"⚠️ Falha ao agendar o envio ao interceptor: {flowname}. "
+            "Continuando execução normal."
+        )
+        return False
+    _track_interceptor_task(task)
+    return True
+
+
+async def _postar_no_interceptor(
+    payload: Dict[str, Any],
+    flowname: str,
+    api_endpoint: str,
+    http_status_code: int,
+) -> bool:
+    """O POST ao interceptor, já com o payload montado. Roda em background e
+    nunca levanta: o resultado vai para o log.
+
+    O `timeout` do httpx vale por operação (conexão, escrita, leitura), então
+    sozinho não limita o POST inteiro; `PRAZO_DO_POST` limita.
+    """
+    try:
+        async with (
+            asyncio.timeout(PRAZO_DO_POST),
+            httpx.AsyncClient(timeout=10.0) as client,
+        ):
             response = await client.post(
                 env.ERROR_INTERCEPTOR_URL,
                 json=payload,
@@ -335,7 +388,7 @@ async def send_error_to_interceptor(
                 )
                 return False
 
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, TimeoutError):
         logger.warning(
             "⚠️ Timeout ao enviar erro para o interceptor. Continuando execução normal."
         )
@@ -410,7 +463,7 @@ async def send_api_error(
         traceback: Stack trace do erro (opcional)
 
     Returns:
-        True se reportado com sucesso, False caso contrário
+        True se o envio foi agendado (ver `send_error_to_interceptor`)
 
     Example - Workflow:
         >>> await send_api_error(
@@ -475,7 +528,7 @@ async def send_general_error(
         input_body: Parâmetros passados para a função (opcional)
 
     Returns:
-        True se reportado com sucesso, False caso contrário
+        True se o envio foi agendado (ver `send_error_to_interceptor`)
 
     Example - Tool simples:
         >>> await send_general_error(
@@ -529,6 +582,25 @@ async def send_general_error(
 # encarrega de removê-la.
 _pending_interceptor_tasks: Set[asyncio.Task] = set()
 
+# O POST ao interceptor sai em background (CHATR-495). Os testes unitários
+# desligam isto (`src/tests/unit/conftest.py`) para conferir o payload logo após
+# a chamada, sem esperar a task; os testes do próprio envio em background ligam.
+ENVIO_EM_BACKGROUND = True
+
+# Teto de POSTs ao interceptor em andamento ao mesmo tempo (CHATR-495). Fora de
+# incidente são poucos por hora; o teto só age com o interceptor lento.
+MAX_ENVIOS_EM_VOO = 200
+
+# Teto do POST inteiro, em segundos. Fica abaixo do prazo de
+# `aguardar_envios_pendentes`, para que a espera do chamador síncrono nunca corte
+# um POST que ainda iria terminar.
+PRAZO_DO_POST = 10.0
+
+# Quanto o encerramento do processo espera pelos POSTs em andamento (ver
+# `aguardar_no_encerramento`). Entra no orçamento de encerramento do pod, junto
+# com o preStop e o flush do BigQuery.
+PRAZO_NO_ENCERRAMENTO = 5.0
+
 
 def _track_interceptor_task(task: asyncio.Task) -> None:
     """
@@ -544,6 +616,11 @@ def _track_interceptor_task(task: asyncio.Task) -> None:
     def _on_done(finished_task: asyncio.Task) -> None:
         _pending_interceptor_tasks.discard(finished_task)
         if finished_task.cancelled():
+            # Ex.: o `asyncio.run` de um chamador síncrono encerrou antes do
+            # POST. Sem este log o report sumiria sem rastro.
+            logger.warning(
+                "⚠️ Report ao interceptor cancelado antes de terminar o envio."
+            )
             return
         exc = finished_task.exception()
         if exc is not None:
@@ -552,6 +629,74 @@ def _track_interceptor_task(task: asyncio.Task) -> None:
             )
 
     task.add_done_callback(_on_done)
+
+
+async def aguardar_envios_pendentes(timeout: float = 15.0) -> int:
+    """Espera os envios ao interceptor em andamento nesta event loop.
+
+    Para quem não pode deixar o POST para depois: o chamador síncrono que roda
+    o report num `asyncio.run` (que cancela as tasks pendentes ao sair) e os
+    testes que conferem o que foi enviado. Nunca levanta; devolve quantos
+    envios ainda não tinham terminado quando o prazo acabou.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+        # Cópia atômica: o set é global, e a loop do servidor o altera enquanto
+        # um chamador síncrono espera aqui de dentro de uma thread do executor.
+        # Iterar o set direto daria "Set changed size during iteration".
+        pendentes = [
+            t for t in list(_pending_interceptor_tasks) if t.get_loop() is loop
+        ]
+        if not pendentes:
+            return 0
+        _, restantes = await asyncio.wait(pendentes, timeout=timeout)
+        return len(restantes)
+    except Exception:
+        logger.opt(exception=True).warning(
+            "⚠️ Falha ao aguardar os envios ao interceptor."
+        )
+        return 0
+
+
+async def reportar_e_aguardar(coro: Any) -> Any:
+    """Roda `coro` (um report) e espera os POSTs que ele agendou.
+
+    É o que um chamador síncrono passa ao `asyncio.run`: sem a espera, o
+    `asyncio.run` cancelaria o POST em background ao encerrar a loop.
+    """
+    resultado = await coro
+    restantes = await aguardar_envios_pendentes()
+    if restantes:
+        logger.warning(
+            f"⚠️ {restantes} envio(s) ao interceptor ainda em andamento no fim "
+            "do prazo; serão cancelados."
+        )
+    return resultado
+
+
+async def aguardar_no_encerramento(prazo: Optional[float] = None) -> int:
+    """Espera, no encerramento do processo, os POSTs ao interceptor em andamento.
+
+    Chamada pelo `AguardarReportsNoEncerramento` no `lifespan.shutdown` da ASGI,
+    que a uvicorn manda no SIGTERM com a loop ainda de pé. O `finally` do
+    lifespan do FastMCP não serve: não roda no SIGTERM (ver `src/app.py`).
+    Devolve quantos envios ficaram sem terminar.
+    """
+    prazo = PRAZO_NO_ENCERRAMENTO if prazo is None else prazo
+    em_andamento = len(_pending_interceptor_tasks)
+    if not em_andamento:
+        return 0
+    logger.info(
+        f"Encerramento: aguardando {em_andamento} envio(s) ao interceptor "
+        f"(até {prazo:g}s)."
+    )
+    restantes = await aguardar_envios_pendentes(timeout=prazo)
+    if restantes:
+        logger.warning(
+            f"⚠️ Encerramento: {restantes} envio(s) ao interceptor não terminaram "
+            "no prazo e serão perdidos."
+        )
+    return restantes
 
 
 def _ja_reportada(e: BaseException) -> bool:
@@ -730,7 +875,9 @@ def interceptor(
                 except RuntimeError:
                     # Não há event loop rodando, tenta criar um
                     try:
-                        asyncio.run(_handle_error(func, args, kwargs, e))
+                        asyncio.run(
+                            reportar_e_aguardar(_handle_error(func, args, kwargs, e))
+                        )
                     except Exception as send_error:
                         # Log silencioso se falhar ao enviar erro
                         logger.opt(exception=send_error).warning(
