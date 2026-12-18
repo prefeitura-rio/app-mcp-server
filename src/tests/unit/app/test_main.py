@@ -79,8 +79,11 @@ def test_main_runs_streamable_http_when_not_local(monkeypatch):
         uvicorn_config={"timeout_graceful_shutdown": 2.0},
     )
     # Fora do modo local, as rotas HTTP próprias ganham o guard que nega por
-    # padrão (sem tracing, é o único middleware).
-    assert [m.cls.__name__ for m in middleware] == ["RequireAuthenticatedByDefault"]
+    # padrão, e o encerramento espera os reports ao interceptor (CHATR-495).
+    assert [m.cls.__name__ for m in middleware] == [
+        "RequireAuthenticatedByDefault",
+        "AguardarReportsNoEncerramento",
+    ]
 
 
 def test_espera_do_encerramento_vem_do_ambiente(monkeypatch):
@@ -101,16 +104,18 @@ def test_com_tracing_o_401_do_guard_tambem_gera_span(monkeypatch):
     assert [m.cls.__name__ for m in middleware] == [
         "OpenTelemetryMiddleware",
         "RequireAuthenticatedByDefault",
+        "AguardarReportsNoEncerramento",
     ]
 
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     # Mesma pilha, só com o provider de teste no lugar do global.
-    otel, guard = middleware
+    otel, guard, encerramento = middleware
     pilha = [
         Middleware(otel.cls, *otel.args, **otel.kwargs, tracer_provider=provider),
         guard,
+        encerramento,
     ]
     chamadas = []
 

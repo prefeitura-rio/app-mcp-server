@@ -23,6 +23,12 @@ FECHADO e pequeno de valores possíveis:
   `src/app.py`; nunca o payload/argumentos da chamada).
 - `status`: `"success"` ou `"error"` (2 valores).
 - `dependency.name`: hoje só `"redis"`.
+- `auth.reason`: motivo da recusa de um token, das constantes `MOTIVO_*` de
+  `src/middleware/keycloak_verifier.py` (9 valores).
+- `auth.issuer`: um dos issuers configurados em `KEYCLOAK_ISSUER`, `"unknown"`
+  (JWT de outro issuer) ou `"none"` (não é JWT).
+- `auth.azp`: só quando a assinatura conferiu; um client de
+  `KEYCLOAK_TRUSTED_CLIENTS` ou `"other"`.
 - `pgm.token.resultado`: o que o cache do token da PGM fez (CHATR-496):
   `hit`, `miss`, `refresh`, `invalidated` ou `redis_error` (5 valores).
 - `pgm.consumidor`: o consumidor da PGM, constante do código (3 valores).
@@ -75,6 +81,7 @@ class Metrics:
         self._tool_calls_active: Optional[UpDownCounter] = None
         self._dependency_duration: Optional[Histogram] = None
         self._dependency_errors_total: Optional[Counter] = None
+        self._auth_rejected_total: Optional[Counter] = None
         self._pgm_token_total: Optional[Counter] = None
         self._pgm_token_duration: Optional[Histogram] = None
 
@@ -126,6 +133,11 @@ class Metrics:
             "mcp.dependency.errors",
             unit="1",
             description="Falhas de chamadas a dependências internas, por nome.",
+        )
+        self._auth_rejected_total = meter.create_counter(
+            "mcp.auth.rejected",
+            unit="1",
+            description="Tokens recusados (401), por motivo, issuer e azp.",
         )
         self._pgm_token_total = meter.create_counter(
             "mcp.pgm.token",
@@ -261,6 +273,23 @@ class Metrics:
         )
         if not success:
             error_counter.add(1, {"dependency.name": dependency})
+
+    def record_auth_rejection(
+        self, reason: str, *, issuer: str, azp: Optional[str] = None
+    ) -> None:
+        """Conta um token recusado (CHATR-497).
+
+        Quem chama já normaliza os rótulos para um conjunto fechado (ver
+        `HybridTokenVerifier._registrar_recusa`): `azp` ausente quando a
+        assinatura não conferiu.
+        """
+        counter = self._auth_rejected_total
+        if counter is None:
+            return
+        attrs = {"auth.reason": reason, "auth.issuer": issuer}
+        if azp is not None:
+            attrs["auth.azp"] = azp
+        counter.add(1, attrs)
 
     def record_pgm_token(
         self,

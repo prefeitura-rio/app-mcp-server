@@ -31,6 +31,7 @@ if __name__ == "__main__":
     else:
         from starlette.middleware import Middleware as StarletteMiddleware
 
+        from src.middleware.encerramento import AguardarReportsNoEncerramento
         from src.middleware.http_guard import (
             DELEGATED_PATH,
             RequireAuthenticatedByDefault,
@@ -50,6 +51,10 @@ if __name__ == "__main__":
         # `@require_authenticated` não nasce pública. Fica dentro do
         # `AuthenticationMiddleware` do FastMCP, que já populou o usuário.
         http_middleware.append(StarletteMiddleware(RequireAuthenticatedByDefault))
+
+        # No SIGTERM, espera os reports ao interceptor que ainda estão em
+        # andamento, em background (CHATR-495). Só age no `lifespan`.
+        http_middleware.append(StarletteMiddleware(AguardarReportsNoEncerramento))
 
         mcp.run(
             transport="streamable-http",
