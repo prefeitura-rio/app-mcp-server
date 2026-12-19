@@ -203,7 +203,7 @@ Todas opcionais, com default, lidas via `getenv_or_action` (não constam em `env
 
 | Arquivo | Papel |
 |---|---|
-| `preflight.py` | Validações de configuração, `REQUIRED_ENV_VARS`, `run_startup_preflight()` |
+| `preflight.py` | Validações de configuração e `run_startup_preflight()` |
 | `registry.py` | `HealthRegistry`, `sanitize_error()`, timeouts e cache |
 | `checks.py` | Os 7 checks e `register_default_checks()` |
 | `routes.py` | Os 3 handlers e `register_health_routes()` |
@@ -213,7 +213,7 @@ Todas opcionais, com default, lidas via `getenv_or_action` (não constam em `env
 
 **Testes novos** (`src/tests/unit/health/`, 68 testes): `test_preflight.py` (16), `test_registry.py` (12), `test_checks.py` (11), `test_routes.py` (9), `test_required_env_sync.py` (2), `test_external_tables.py` (18).
 
-`test_required_env_sync.py` merece nota: faz parse de `src/config/env.py` via `ast` e compara com `REQUIRED_ENV_VARS`, apontando exatamente qual variável saiu de sincronia. A duplicação da lista é necessária — o preflight não pode importar `env.py`, já que o objetivo é reportar todas as faltantes antes que ele aborte na primeira.
+> **Atualizado (CHATR-159).** A lista `REQUIRED_ENV_VARS` e o `test_required_env_sync.py`, que a comparava com o `env.py`, não existem mais. O preflight chama o `validate_all()` dos contextos de `src/config/`. Ver [CHATR-154](CHATR-154-config-pydantic-settings.md).
 
 **Modificados**:
 

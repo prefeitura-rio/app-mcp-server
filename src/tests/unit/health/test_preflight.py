@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from src.config import base
 from src.health import preflight
 
 
@@ -21,8 +22,12 @@ def _reset_gcp_cache(monkeypatch):
 @pytest.fixture
 def full_env(monkeypatch, tmp_path):
     """Ambiente completo e válido, para os testes partirem de um estado limpo."""
-    for name in preflight.REQUIRED_ENV_VARS:
-        monkeypatch.setenv(name, f"valor-{name.lower()}")
+    base._importar_contextos()
+    for classe in base._registro.values():
+        for name, campo in classe.model_fields.items():
+            if campo.is_required():
+                monkeypatch.setenv(name, f"valor-{name.lower()}")
+    monkeypatch.setenv("REDIS_TTL_SECONDS", "3600")
     # Modo `key`, o padrão: as chaves são obrigatórias.
     monkeypatch.delenv("GOOGLE_AUTH_MODE", raising=False)
     monkeypatch.delenv("BIGQUERY_PROJECT_ID", raising=False)
@@ -64,18 +69,35 @@ def test_reporta_todas_as_variaveis_faltantes_de_uma_vez(full_env, monkeypatch):
     monkeypatch.delenv("IPTU_API_URL")
     monkeypatch.delenv("PROXY_URL")
 
-    errors = preflight.check_required_env()
+    # O ponto do preflight: as três aparecem juntas, não uma por deploy, e as do
+    # mesmo contexto vêm em sequência.
+    ausente = "Variável de ambiente obrigatória ausente ou vazia:"
+    assert preflight.check_config() == [
+        f"[iptu] {ausente} IPTU_API_URL",
+        f"[iptu] {ausente} PROXY_URL",
+        f"[sgrc] {ausente} SGRC_URL",
+    ]
 
-    # O ponto do preflight: as três aparecem juntas, não uma por deploy.
-    assert len(errors) == 3
-    joined = " ".join(errors)
-    for name in ("SGRC_URL", "IPTU_API_URL", "PROXY_URL"):
-        assert name in joined
+
+def test_n_problemas_geram_n_erros_numa_execucao_so(full_env, monkeypatch):
+    """Ausente fixa, ausente condicional ao modo e valor inválido, juntas."""
+    monkeypatch.delenv("REDIS_URL")
+    monkeypatch.setenv("REDIS_TTL_SECONDS", "segredo-nao-numerico")
+    monkeypatch.delenv("WORKFLOWS_GCP_SERVICE_ACCOUNT")
+    monkeypatch.delenv("WORKFLOWS_GCS_BUCKET")
+
+    errors = preflight.check_config()
+
+    assert len(errors) == 4
+    assert [e.split("]")[0] for e in errors] == ["[gcp", "[gcp", "[redis", "[redis"]
+    (invalido,) = [e for e in errors if "REDIS_TTL_SECONDS" in e]
+    assert "REDIS_TTL_SECONDS inválida" in invalido
+    assert "segredo" not in invalido
 
 
 def test_variavel_vazia_conta_como_ausente(full_env, monkeypatch):
     monkeypatch.setenv("SGRC_URL", "   ")
-    assert any("SGRC_URL" in error for error in preflight.check_required_env())
+    assert any("SGRC_URL" in error for error in preflight.check_config())
 
 
 @pytest.mark.parametrize(
@@ -160,14 +182,14 @@ def test_preflight_nao_aborta_com_ambiente_valido(full_env):
 
 def test_lista_de_modelos_da_busca_ausente_e_valida(full_env, monkeypatch):
     monkeypatch.delenv("GEMINI_SEARCH_MODELS", raising=False)
-    assert preflight.check_gemini_search_config() == []
+    assert preflight.check_config() == []
 
 
 def test_lista_de_modelos_da_busca_valida_passa(full_env, monkeypatch):
     monkeypatch.setenv(
         "GEMINI_SEARCH_MODELS", '[{"model": "gemini-3.5-flash-lite", "timeout_s": 20}]'
     )
-    assert preflight.check_gemini_search_config() == []
+    assert preflight.check_config() == []
 
 
 def test_lista_de_modelos_da_busca_com_limite_de_consultas_passa(full_env, monkeypatch):
@@ -178,7 +200,7 @@ def test_lista_de_modelos_da_busca_com_limite_de_consultas_passa(full_env, monke
         '{"model": "gemini-3.5-flash-lite", "timeout_s": 20, '
         '"thinking_level": "MINIMAL", "max_search_queries": 1}]',
     )
-    assert preflight.check_gemini_search_config() == []
+    assert preflight.check_config() == []
 
 
 def test_limite_de_consultas_invalido_aborta_o_boot(full_env, monkeypatch):
@@ -187,8 +209,8 @@ def test_limite_de_consultas_invalido_aborta_o_boot(full_env, monkeypatch):
         '[{"model": "gemini-3.5-flash-lite", "max_search_queries": 0}]',
     )
 
-    assert preflight.check_gemini_search_config() == [
-        "GEMINI_SEARCH_MODELS[0] (gemini-3.5-flash-lite).max_search_queries: "
+    assert preflight.check_config() == [
+        "[gemini] GEMINI_SEARCH_MODELS[0] (gemini-3.5-flash-lite).max_search_queries: "
         "precisa ser ≥ 1 (recebido: 0)"
     ]
 
@@ -203,9 +225,9 @@ def test_lista_de_modelos_da_busca_invalida_aborta_o_boot(full_env, monkeypatch)
     errors = preflight.collect_preflight_errors()
 
     assert errors == [
-        "GEMINI_SEARCH_MODELS[0] (gemini-2.5-flash-lite).timout_s: campo desconhecido "
+        "[gemini] GEMINI_SEARCH_MODELS[0] (gemini-2.5-flash-lite).timout_s: campo desconhecido "
         "(recebido: 45)",
-        "GEMINI_SEARCH_MODELS[1].model: campo obrigatório ausente",
+        "[gemini] GEMINI_SEARCH_MODELS[1].model: campo obrigatório ausente",
     ]
     with pytest.raises(SystemExit):
         preflight.run_startup_preflight()
@@ -233,13 +255,6 @@ def adc_env(full_env, monkeypatch):
     return chamadas
 
 
-def test_lista_fixa_nao_tem_as_chaves():
-    """As chaves são cobradas por modo, não sempre."""
-    assert "GCP_SERVICE_ACCOUNT_CREDENTIALS" not in preflight.REQUIRED_ENV_VARS
-    assert "WORKFLOWS_GCP_SERVICE_ACCOUNT" not in preflight.REQUIRED_ENV_VARS
-    assert "WORKFLOWS_GCS_BUCKET" in preflight.REQUIRED_ENV_VARS
-
-
 @pytest.mark.parametrize(
     "nome", ["GCP_SERVICE_ACCOUNT_CREDENTIALS", "WORKFLOWS_GCP_SERVICE_ACCOUNT"]
 )
@@ -248,7 +263,9 @@ def test_modo_key_exige_as_chaves(full_env, monkeypatch, nome):
 
     errors = preflight.collect_preflight_errors()
 
-    assert errors == [f"Variável de ambiente obrigatória ausente ou vazia: {nome}"]
+    assert errors == [
+        f"[gcp] Variável de ambiente obrigatória ausente ou vazia: {nome}"
+    ]
 
 
 def test_modo_key_explicito_e_igual_ao_padrao(full_env, monkeypatch):
@@ -288,7 +305,9 @@ def test_modo_adc_exige_projeto_e_bucket(adc_env, monkeypatch, nome):
 
     errors = preflight.collect_preflight_errors()
 
-    assert errors == [f"Variável de ambiente obrigatória ausente ou vazia: {nome}"]
+    assert errors == [
+        f"[gcp] Variável de ambiente obrigatória ausente ou vazia: {nome}"
+    ]
 
 
 def test_modo_adc_sem_credencial_aborta_o_boot(full_env, monkeypatch):
@@ -334,7 +353,7 @@ def test_modo_invalido_aborta_o_boot(full_env, monkeypatch):
     errors = preflight.collect_preflight_errors()
 
     assert errors == [
-        "GOOGLE_AUTH_MODE inválida: 'workload-identity' (valores aceitos: key, adc)"
+        "[gcp] GOOGLE_AUTH_MODE inválida: 'workload-identity' (valores aceitos: key, adc)"
     ]
     with pytest.raises(SystemExit):
         preflight.run_startup_preflight()

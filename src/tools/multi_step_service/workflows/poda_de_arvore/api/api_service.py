@@ -185,9 +185,8 @@ def _geometry_index(nome_arquivo: str) -> _GeometryIndex:
     primeiro a chegar constrói e os demais esperam por ele, em vez de fazerem
     o mesmo trabalho em paralelo.
 
-    Aquecer isto no preflight resolveria também o pico de latência da primeira
-    consulta, mas `src/health/preflight.py` não pode importar `src.config.env`
-    — é o que garante que ele reporte todas as variáveis faltantes de uma vez.
+    Aquecer isto no boot resolveria também o pico de latência da primeira
+    consulta. Ainda não é feito.
     """
     with _INDEX_LOCK:
         return _build_geometry_index(nome_arquivo)

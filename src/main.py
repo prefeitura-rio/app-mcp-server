@@ -16,9 +16,9 @@ import src.utils.log  # noqa: F401,E402
 
 from src.health.preflight import run_startup_preflight
 
-# Precisa rodar ANTES de `src.app`, que importa `src.config.env` e aborta na
-# primeira variável faltante. O preflight reporta todas de uma vez e só então
-# deixa (ou não) a aplicação subir.
+# Precisa rodar ANTES de `src.app`, que importa `src.config.env`: ele também
+# recusa variável faltante, mas com um traceback e sem as demais verificações. O
+# preflight reporta tudo de uma vez e só então deixa (ou não) a aplicação subir.
 run_startup_preflight()
 
 from src.app import mcp  # noqa: E402

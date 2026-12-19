@@ -7,9 +7,8 @@ Garantias que este módulo oferece ao endpoint que o consome:
 - nenhum check pode martelar uma dependência (cache curto + single-flight);
 - nenhum check pode vazar credencial na resposta (ver `sanitize_error`).
 
-Não importa `src.config.env`: as variáveis de ajuste são lidas via
-`getenv_or_action`, o que mantém o módulo importável isoladamente nos testes
-unitários (que constroem um pacote `src` sintético).
+As variáveis de ajuste ainda são lidas aqui, via `getenv_or_action`. Elas já estão
+declaradas em `src/config/health.py`, de onde passam a vir no CHATR-160.
 """
 
 from __future__ import annotations
