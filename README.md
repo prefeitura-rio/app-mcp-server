@@ -21,6 +21,8 @@ VALID_TOKENS="token"
 IS_LOCAL="true"
 ```
 
+Este é o único `.env` lido; um `.env` na raiz é ignorado. A precedência é: ambiente do processo, depois `src/config/.env`, depois o default do código.
+
 ## 🛠️ Uso Local
 
 ### Opção 1: Interface Web Local

@@ -84,84 +84,20 @@ class FakeAsyncClientContext:
 
 
 @pytest.fixture
-def infisical_module(monkeypatch):
-    module = load_module("test_infisical_module", "src/utils/infisical.py")
-    module._read_dotenv.cache_clear()
-    return module
-
-
-def test_load_dotenv_returns_empty_when_missing(
-    tmp_path, monkeypatch, infisical_module
-):
-    monkeypatch.chdir(tmp_path)
-
-    assert infisical_module._load_dotenv() == {}
-
-
-def test_load_dotenv_parses_values_and_uses_cache(
-    tmp_path, monkeypatch, infisical_module
-):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / ".env").write_text(
-        "\n".join(
-            [
-                "# comment",
-                "FOO=bar",
-                'BAR="baz qux"',
-                "SPACED = ' value '",
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    parsed = infisical_module._load_dotenv()
-    second = infisical_module._load_dotenv()
-
-    assert parsed == {"FOO": "bar", "BAR": "baz qux", "SPACED": " value "}
-    assert second is parsed
-
-
-def test_load_dotenv_cache_clear_forca_nova_leitura(
-    tmp_path, monkeypatch, infisical_module
-):
-    monkeypatch.chdir(tmp_path)
-    env_file = tmp_path / ".env"
-    env_file.write_text("FOO=um", encoding="utf-8")
-
-    assert infisical_module._load_dotenv() == {"FOO": "um"}
-
-    env_file.write_text("FOO=dois", encoding="utf-8")
-    assert infisical_module._load_dotenv() == {"FOO": "um"}, "leitura memoizada"
-
-    infisical_module._read_dotenv.cache_clear()
-    assert infisical_module._load_dotenv() == {"FOO": "dois"}
-
-
-def test_load_dotenv_sem_arquivo_nao_e_memoizado(
-    tmp_path, monkeypatch, infisical_module
-):
-    monkeypatch.chdir(tmp_path)
-
-    assert infisical_module._load_dotenv() == {}
-
-    (tmp_path / ".env").write_text("FOO=bar", encoding="utf-8")
-    assert infisical_module._load_dotenv() == {"FOO": "bar"}
+def infisical_module():
+    return load_module("test_infisical_module", "src/utils/infisical.py")
 
 
 def test_getenv_or_action_respects_env_precedence(monkeypatch, infisical_module):
     monkeypatch.setattr(
-        infisical_module, "_load_dotenv", lambda: {"TOKEN": "from-file"}
-    )
-    monkeypatch.setattr(
         infisical_module, "getenv", lambda *_args, **_kwargs: "from-env"
     )
 
-    assert infisical_module.getenv_or_action("TOKEN", action="ignore") == "from-env"
+    assert infisical_module.getenv_or_action("TOKEN", default="padrao") == "from-env"
 
 
 def test_getenv_or_action_supports_warn_ignore_and_raise(monkeypatch, infisical_module):
     monkeypatch.setattr(infisical_module, "getenv", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(infisical_module, "_load_dotenv", lambda: {})
     warnings = []
     monkeypatch.setattr(infisical_module.logger, "warning", warnings.append)
 

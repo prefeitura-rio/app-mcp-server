@@ -69,10 +69,9 @@ class RockInRioState:
     """
 
     #: Configuração numérica já resolvida (`cache._config_float`).
-    #: `getenv_or_action` cai no `.env` da raiz quando a variável não está no
-    #: ambiente, e esse caminho refaz um `Path(".env").exists()` a cada chamada
-    #: — que aconteceria várias vezes por requisição, porque `_dentro_do_teto`
-    #: consulta o teto toda vez que roda. Os valores não mudam em runtime.
+    #: `_dentro_do_teto` consulta o teto várias vezes por requisição, e um valor
+    #: inválido repetiria o aviso no log a cada uma. Os valores não mudam em
+    #: runtime.
     config_cache: Dict[str, float] = field(default_factory=dict)
 
     #: Cache de processo do line-up. Fica na frente do Redis: é o que mantém a

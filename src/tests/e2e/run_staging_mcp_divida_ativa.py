@@ -59,7 +59,7 @@ def clean_env_value(value: str) -> str:
 
 
 def read_env_file_value(name: str) -> str:
-    env_path = os.environ.get("ENV_FILE", ".env")
+    env_path = os.environ.get("ENV_FILE", "src/config/.env")
     if not os.path.exists(env_path):
         return ""
 

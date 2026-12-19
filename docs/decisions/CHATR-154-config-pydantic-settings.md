@@ -1,7 +1,7 @@
 # Configuração em pydantic-settings, dividida por contexto
 
 - **Épico**: [CHATR-154](https://iplanrio-pcrj.atlassian.net/browse/CHATR-154)
-- **Status**: em andamento; entregues a fase 1 (CHATR-155), exceto `GOVBR_*`, e a fase 2 (CHATR-156)
+- **Status**: em andamento; entregues a fase 1 (CHATR-155), exceto `GOVBR_*`, a fase 2 (CHATR-156) e a fase 3 (CHATR-157)
 - **Data**: 2026-12-19
 
 O desenho completo e as 8 fases estão no card. Este documento registra as
@@ -34,7 +34,7 @@ Só o mecanismo. Nenhum contexto foi declarado e nenhum consumidor mudou: o
 | Arquivo | Papel |
 | --- | --- |
 | `src/config/base.py` | `BaseConfig`, registro dos contextos, `get_config()` e `validate_all()` |
-| `src/config/loader.py` | `load_dotenv()` único, que exporta para `os.environ`. Passa a ser chamado na fase 3 |
+| `src/config/loader.py` | `load_dotenv()` único, que exporta para `os.environ` |
 | `src/config/settings.py` | Fachada: `settings.<contexto>.<VARIAVEL>` |
 
 Um contexto novo declara `class RedisConfig(BaseConfig, contexto="redis")` e tem
@@ -55,3 +55,35 @@ Decisões:
   próprio não deve pôr o valor na mensagem.
 - **Sem `env_file`.** O `.env` entra só pelo `os.environ`, que é onde o pacote
   `prefeitura_rio` lê as `SGRC_*`.
+
+## Fase 3: um `.env` só (CHATR-157)
+
+Havia dois: `src/config/.env`, lido pelo python-dotenv e exportado para
+`os.environ`, e um `.env` na raiz, lido por um parser próprio em
+`src/utils/infisical.py` que não exportava. Fica o primeiro, carregado pelo
+`src/config/loader.py`. O parser próprio foi removido.
+
+Precedência: **ambiente do processo > `src/config/.env` > default do código**.
+
+Exceção conhecida: `DEBUG` e `LOG_LEVEL` são lidas no import de `src`, antes do
+carregamento, então só valem pelo ambiente do processo. Já era assim, e se
+resolve quando as duas virarem campos de um contexto.
+
+Decisões:
+
+- **Quem carrega é o preflight e o `env.py`**, e não `src/__init__.py`. Lá
+  rodaria antes do `conftest.py`, e as credenciais locais ganhariam dos valores
+  falsos dos testes.
+- **O caminho é relativo ao diretório corrente**, como antes. Os testes que não
+  podem ver credencial real rodam de um diretório vazio.
+
+Bibliotecas que leem `os.environ` direto, e por isso dependem da exportação:
+
+| Biblioteca | O que lê |
+| --- | --- |
+| `prefeitura_rio` | `SGRC_*`, só na hora de abrir o chamado. Coberto por teste |
+| OpenTelemetry | Opções `OTEL_*` que não passamos no código |
+| Clientes do Google (`google-auth`, `storage`, `bigquery`, `genai`) | Credencial padrão, projeto e emuladores, quando não informados no código |
+| `fastmcp` | `FASTMCP_*`. Também lê por conta própria um `.env` na raiz, só para essas variáveis |
+| `httpx` | Proxy e certificados (`SSL_CERT_FILE`) |
+| `langchain_core`, `langsmith` | Tracing do LangSmith |
