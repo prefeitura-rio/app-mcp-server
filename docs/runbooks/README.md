@@ -15,6 +15,12 @@ that is expected to detect it in production.
 | Stale telemetry | [stale-telemetry.md](stale-telemetry.md) | `signoz_alert.mcp_telemetry_freshness` (`runbook_url` slug `mcp/telemetry-freshness`) | warning | Ticket (ambiguous with an outage — see runbook) |
 | Failed canary | [failed-canary.md](failed-canary.md) | `AnalysisTemplate/mcp-success-rate` referenced by `Rollout/mcp`'s canary `strategy.canary.analysis` (`k8s/prod/resources.yaml`) — **not** a SigNoz alert, see runbook for why | n/a (Rollout aborts automatically) | Ticket (auto-remediated) |
 
+Planned procedures, not tied to an alert (in Portuguese):
+
+- [migracao-de-issuer-do-keycloak.md](migracao-de-issuer-do-keycloak.md):
+  checklist to switch the Keycloak realm without breaking OAuth clients
+  (CHATR-497).
+
 All five source resources live in `infra/superapp` (a sibling repository in
 this workspace), which this repository (`app-mcp-server`) does not own or
 modify. Every runbook below cites the exact resource address and, where the
