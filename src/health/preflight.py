@@ -13,10 +13,10 @@ pertencem aqui: são transitórias, e derrubar o pod por causa delas
 transformaria degradação parcial em indisponibilidade total. Essas são
 reportadas em `/health/detail`.
 
-Restrição de import: este módulo NÃO pode importar `src.config.env`. O
-objetivo é justamente relatar todas as variáveis faltantes de uma vez, e o
-import de `src.config.env` levanta `EnvironmentError` na primeira que faltar.
-Por isso lemos o ambiente via `getenv_or_action`, que não tem essa dependência.
+As variáveis são validadas pelos contextos de `src/config/`: importar um contexto
+não falha, só instanciar, e `validate_all()` junta os erros de todos. O import de
+`src.config.env` continua fora daqui porque ele levanta erro em vez de devolver a
+lista.
 """
 
 from __future__ import annotations
@@ -27,62 +27,17 @@ import os
 import sys
 from functools import lru_cache
 from pathlib import Path
-from types import MappingProxyType
-from typing import List, Mapping, Optional, Tuple
+from typing import List, Optional, Tuple
 
-from src.config import gemini_search, google_auth
+from src.config import google_auth
+from src.config.base import ProblemaDeConfig, validate_all
 from src.config.loader import load_dotenv
 from src.utils.infisical import getenv_or_action
 from src.utils.log import logger
 
-# O preflight roda antes do `src/config/env.py` e precisa enxergar as mesmas
-# variáveis: sem isto, quem usa `.env` local o veria reprovar tudo.
+# O preflight é o primeiro a ler configuração: sem isto, quem usa `.env` local o
+# veria reprovar tudo.
 load_dotenv()
-
-# Variáveis sem `default` e sem `action="ignore"/"warn"` em src/config/env.py,
-# ou seja, aquelas cujo import já derruba o processo — só que uma de cada vez.
-# `src/tests/unit/health/test_required_env_sync.py` faz o parse de env.py e
-# garante que esta lista não saia de sincronia.
-REQUIRED_ENV_VARS: tuple[str, ...] = (
-    "DATA_DIR",
-    "DIVIDA_ATIVA_ACCESS_KEY",
-    "DIVIDA_ATIVA_API_URL",
-    "ERROR_INTERCEPTOR_TOKEN",
-    "ERROR_INTERCEPTOR_URL",
-    "GMAPS_API_TOKEN",
-    "GOOGLE_MAPS_API_KEY",
-    "GOOGLE_MAPS_API_URL",
-    "IPTU_API_TOKEN",
-    "IPTU_API_URL",
-    "NOMINATIM_API_URL",
-    "PROXY_URL",
-    "REDIS_TTL_SECONDS",
-    "REDIS_URL",
-    "SGRC_AUTHORIZATION_HEADER",
-    "SGRC_BODY_TOKEN",
-    "SGRC_URL",
-    "SHORT_API_TOKEN",
-    "SHORT_API_URL",
-    "TYPESENSE_PARAMETERS",
-    "VALID_TOKENS",
-    "WA_IPTU_PUBLIC_KEY",
-    "WA_IPTU_TOKEN",
-    "WA_IPTU_URL",
-    "WORKFLOWS_GCS_BUCKET",
-)
-
-# Obrigatórias conforme `GOOGLE_AUTH_MODE` (INFRAVPIA-927). Em env.py elas têm
-# default, então ficam fora da lista acima e do teste de sincronia. No modo
-# `adc` as chaves não são exigidas nem validadas, mesmo se preenchidas.
-REQUIRED_ENV_VARS_BY_AUTH_MODE: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {
-        google_auth.MODE_KEY: (
-            "GCP_SERVICE_ACCOUNT_CREDENTIALS",
-            "WORKFLOWS_GCP_SERVICE_ACCOUNT",
-        ),
-        google_auth.MODE_ADC: ("BIGQUERY_PROJECT_ID",),
-    }
-)
 
 # Arquivos lidos por src/tools/multi_step_service/workflows/poda_de_arvore.
 REQUIRED_DATA_FILES: tuple[str, ...] = ("bairros.json", "logradouros.json")
@@ -99,8 +54,8 @@ def _get(name: str) -> Optional[str]:
 def get_google_auth_mode() -> Optional[str]:
     """`GOOGLE_AUTH_MODE` já normalizado, ou `None` se o valor for inválido.
 
-    Inválido é reportado por `check_google_auth_mode`; quem chama aqui só
-    precisa saber se há um modo para seguir.
+    Inválido é reportado por `check_config`; quem chama aqui só precisa saber se
+    há um modo para seguir.
     """
     try:
         return google_auth.parse_google_auth_mode(_get(google_auth.ENV_NAME))
@@ -108,30 +63,24 @@ def get_google_auth_mode() -> Optional[str]:
         return None
 
 
-def check_google_auth_mode() -> Optional[str]:
-    """Valida `GOOGLE_AUTH_MODE` com o mesmo parser do `src.config.env`."""
-    try:
-        google_auth.parse_google_auth_mode(_get(google_auth.ENV_NAME))
-    except google_auth.GoogleAuthModeError as exc:
-        return str(exc)
-    return None
+def check_config() -> List[str]:
+    """Todas as variáveis ausentes ou inválidas, agrupadas por contexto.
 
-
-def check_required_env() -> List[str]:
-    """Retorna TODAS as variáveis obrigatórias ausentes ou vazias.
-
-    Diferente do import de `src.config.env`, que aborta na primeira, aqui a
-    lista é completa: o operador descobre tudo em um deploy, não em N.
-    As que dependem de `GOOGLE_AUTH_MODE` entram conforme o modo; com modo
-    inválido, só a lista fixa (o erro do modo sai de `check_google_auth_mode`).
+    O operador descobre tudo em um deploy, não em N. O valor recebido não entra na
+    mensagem, salvo em `GOOGLE_AUTH_MODE` e `GEMINI_SEARCH_MODELS`, que não são
+    segredo.
     """
-    required = REQUIRED_ENV_VARS + REQUIRED_ENV_VARS_BY_AUTH_MODE.get(
-        get_google_auth_mode(), ()
-    )
-    missing = [name for name in required if not (_get(name) or "").strip()]
     return [
-        f"Variável de ambiente obrigatória ausente ou vazia: {name}" for name in missing
+        f"[{problema.contexto}] {_descrever(problema)}" for problema in validate_all()
     ]
+
+
+def _descrever(problema: ProblemaDeConfig) -> str:
+    if problema.tipo == "missing":
+        return f"Variável de ambiente obrigatória ausente ou vazia: {problema.variavel}"
+    if problema.tipo == "value_error":
+        return problema.mensagem  # validador nosso: o texto já cita a variável
+    return f"{problema.variavel} inválida: {problema.mensagem}"
 
 
 def check_gcp_credentials() -> Optional[str]:
@@ -152,7 +101,7 @@ def check_gcp_credentials() -> Optional[str]:
 
     raw = _get("GCP_SERVICE_ACCOUNT_CREDENTIALS")
     if not raw:
-        return None  # já reportado por check_required_env
+        return None  # já reportado por check_config
 
     return _gcp_credentials_verdict(raw)
 
@@ -249,7 +198,7 @@ def check_valid_tokens() -> Optional[str]:
     """
     raw = _get("VALID_TOKENS")
     if not raw:
-        return None  # já reportado por check_required_env
+        return None  # já reportado por check_config
 
     tokens = [token.strip() for token in raw.split(",")]
     if any(not token for token in tokens):
@@ -261,7 +210,7 @@ def check_data_files() -> List[str]:
     """Verifica que os arquivos geográficos existem e são legíveis."""
     raw_dir = _get("DATA_DIR")
     if not raw_dir:
-        return []  # já reportado por check_required_env
+        return []  # já reportado por check_config
 
     data_dir = Path(raw_dir)
     if not data_dir.is_dir():
@@ -285,7 +234,7 @@ def check_redis_url() -> Optional[str]:
     """
     raw = _get("REDIS_URL")
     if not raw:
-        return None  # já reportado por check_required_env
+        return None  # já reportado por check_config
 
     try:
         import redis.asyncio as redis
@@ -301,28 +250,12 @@ def check_redis_url() -> Optional[str]:
     return None
 
 
-def check_gemini_search_config() -> List[str]:
-    """Valida `GEMINI_SEARCH_MODELS` com o mesmo parser do `src.config.env`.
-
-    Ausente ou vazia é válida (vale a configuração do código). Preenchida e
-    inválida, cada problema vira um erro: o import de `src.config.env` também
-    falharia, mas só depois de reportar as variáveis obrigatórias.
-    """
-    try:
-        gemini_search.parse_search_config(_get(gemini_search.ENV_NAME))
-    except gemini_search.SearchConfigError as exc:
-        return exc.errors
-    return []
-
-
 def collect_preflight_errors() -> List[str]:
     """Roda todas as validações e devolve a lista consolidada de erros."""
     errors: List[str] = []
-    errors.extend(check_required_env())
+    errors.extend(check_config())
     errors.extend(check_data_files())
-    errors.extend(check_gemini_search_config())
     for check in (
-        check_google_auth_mode,
         check_gcp_credentials,
         check_google_adc,
         check_valid_tokens,

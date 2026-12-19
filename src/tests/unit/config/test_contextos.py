@@ -13,8 +13,8 @@ from src.config.gemini_search import DEFAULT_CONFIG
 
 CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
 
-# Opcionais e o default de cada uma. As obrigatórias são conferidas contra o
-# preflight em `test_required_env_sync.py`.
+# Opcionais e o default de cada uma. Uma obrigatória que ganhe default, ou o
+# contrário, quebra `test_defaults`.
 DEFAULTS = {
     "auth": {
         "KEYCLOAK_JWKS_URI": None,

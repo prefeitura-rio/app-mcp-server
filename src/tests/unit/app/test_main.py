@@ -148,8 +148,8 @@ def test_main_runs_config_preflight(monkeypatch):
 def test_preflight_precede_o_import_da_aplicacao():
     """O preflight precisa rodar antes de `src.app` ser importado.
 
-    `src.app` importa `src.config.env`, que aborta na primeira variável
-    faltante — o que anularia o propósito de reportar todas de uma vez. A
+    `src.app` importa `src.config.env`, que recusa variável faltante com um
+    traceback, antes das demais verificações e do relatório consolidado. A
     ordem é frágil justamente porque parece um import fora de lugar: este
     teste impede que alguém "conserte" o E402 movendo os imports para o topo.
     """

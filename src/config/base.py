@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from importlib import import_module
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any, Mapping, NamedTuple
 
 from loguru import logger
 from pydantic import (
@@ -170,6 +170,16 @@ def get_config(contexto: str) -> BaseConfig:
     return classe()
 
 
+def _mensagens(erro: Mapping[str, Any]) -> list[str]:
+    """Erro levantado por validador nosso sai com o texto dele, sem o prefixo do
+    pydantic. O que agrupa vários problemas em `errors` vira um por problema."""
+    original = erro.get("ctx", {}).get("error")
+    if not isinstance(original, Exception):
+        return [erro["msg"]]
+    agrupados = getattr(original, "errors", None)
+    return agrupados if isinstance(agrupados, list) else [str(original)]
+
+
 def validate_all() -> list[ProblemaDeConfig]:
     """Instancia todos os contextos e devolve todos os problemas de uma vez."""
     _importar_contextos()
@@ -183,11 +193,10 @@ def validate_all() -> list[ProblemaDeConfig]:
                     contexto=contexto,
                     variavel=".".join(str(parte) for parte in erro["loc"]),
                     tipo=erro["type"],
-                    mensagem=erro["msg"],
+                    mensagem=mensagem,
                 )
-                for erro in exc.errors(
-                    include_url=False, include_context=False, include_input=False
-                )
+                for erro in exc.errors(include_url=False, include_input=False)
+                for mensagem in _mensagens(erro)
             )
     return problemas
 

@@ -44,9 +44,8 @@ from src.utils.log import logger
 # query a cada ciclo para reportar algo que não afeta o serviço.
 EXTERNAL_TABLES: tuple[str, ...] = ("rj-iplanrio.plus_codes.equipamentos_instrucoes",)
 
-# Intervalo entre sondagens. Lido via `getenv_or_action` (e não em `env.py`)
-# pelo mesmo motivo das variáveis de `registry.py`: mantém o módulo
-# importável isoladamente nos testes unitários.
+# Intervalo entre sondagens. Ainda lido via `getenv_or_action`, como as variáveis
+# de `registry.py`; passa a vir de `src/config/health.py` no CHATR-160.
 DEFAULT_PROBE_INTERVAL_S = 300.0
 
 

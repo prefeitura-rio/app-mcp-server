@@ -41,7 +41,6 @@ from fastmcp.server.auth import AccessToken, JWTVerifier
 
 from src.config.env import EXCLUDED_TOOLS, KEYCLOAK_TRUSTED_CLIENTS
 from src.config.gemini_search import _MENSAGENS
-from src.health.preflight import REQUIRED_ENV_VARS_BY_AUTH_MODE
 from src.middleware.keycloak_verifier import AzpConstrainedJWTVerifier
 from src.tools import search as search_mod
 from src.tools.cor_alert_tools import (
@@ -97,7 +96,6 @@ CONSTANTES = {
     "FRASE_POR_CONTEXTO": FRASE_POR_CONTEXTO,
     "_MENSAGEM_POR_MOTIVO": search_mod._MENSAGEM_POR_MOTIVO,
     "MARCADORES_QUERY": MARCADORES_QUERY,
-    "REQUIRED_ENV_VARS_BY_AUTH_MODE": REQUIRED_ENV_VARS_BY_AUTH_MODE,
     "SOURCE_V2": SOURCE_V2,
     "KEYCLOAK_TRUSTED_CLIENTS": KEYCLOAK_TRUSTED_CLIENTS,
     "EXCLUDED_TOOLS": EXCLUDED_TOOLS,

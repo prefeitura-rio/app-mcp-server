@@ -1,7 +1,8 @@
 # Configuração em pydantic-settings, dividida por contexto
 
 - **Épico**: [CHATR-154](https://iplanrio-pcrj.atlassian.net/browse/CHATR-154)
-- **Status**: em andamento; entregues a fase 1 (CHATR-155), exceto `GOVBR_*`, a fase 2 (CHATR-156), a fase 3 (CHATR-157) e a fase 4 (CHATR-158)
+- **Status**: em andamento; entregues a fase 1 (CHATR-155), exceto `GOVBR_*`, a fase 2 (CHATR-156), a fase 3 (CHATR-157), a
+  fase 4 (CHATR-158) e a fase 5 (CHATR-159)
 - **Data**: 2026-12-19
 
 O desenho completo e as 8 fases estão no card. Este documento registra as
@@ -146,3 +147,28 @@ variáveis preenchidas e válidas, ou ausentes, tipo e valor são os mesmos. Mud
 | Opcional em branco | Texto em branco, ou erro se fosse número | Default |
 | Obrigatória em branco, fora do preflight | Passava | Erro. O preflight já reprovava |
 | Faltante ou inválida no import do `env.py` | Erro na primeira | Um erro só, com todas |
+
+## Fase 5: preflight sem lista duplicada (CHATR-159)
+
+O preflight chama `validate_all()`. Saíram `REQUIRED_ENV_VARS`,
+`REQUIRED_ENV_VARS_BY_AUTH_MODE`, o teste de sincronia e os checks separados de
+`GOOGLE_AUTH_MODE` e `GEMINI_SEARCH_MODELS`, que os contextos já validam.
+
+Tornar uma variável obrigatória agora é só não dar default ao campo.
+
+Uma linha por problema, com o contexto na frente:
+
+```
+[gcp] Variável de ambiente obrigatória ausente ou vazia: WORKFLOWS_GCS_BUCKET
+[redis] REDIS_TTL_SECONDS inválida: Input should be a valid integer, ...
+```
+
+Decisões:
+
+- **Valor inválido também entra no relatório.** Antes, um número malformado
+  passava pelo preflight e derrubava o import do `env.py` com um traceback.
+- **Os checks que não são de presença ficam como estavam:** formato da chave do
+  GCP, credencial do ADC, tokens vazios, `REDIS_URL` e arquivos de dados. Eles
+  seguem lendo o ambiente direto, porque o health check os chama em runtime.
+- **`HEALTH_*`, `READINESS_*` e `EXTERNAL_TABLES_*` passam pelo boot, mas não o
+  derrubam:** valor inválido vira o default, com aviso.
