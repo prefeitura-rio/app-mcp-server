@@ -1,3 +1,4 @@
+import os
 from collections.abc import Collection
 from typing import List, Optional
 from langchain_core.tools import BaseTool
@@ -10,7 +11,13 @@ from src.config import env
 
 from src.utils.log import logger
 
-logger.debug(env.MCP_SERVER_URL)
+# Lidas direto do ambiente: só este script usa as duas, então não ocupam a
+# configuração da aplicação (CHATR-155). Importar `env` acima já exportou o
+# `src/config/.env` para `os.environ`.
+MCP_SERVER_URL = os.getenv("MCP_SERVER_URL")
+MCP_API_TOKEN = os.getenv("MCP_API_TOKEN")
+
+logger.debug(MCP_SERVER_URL)
 
 
 async def get_mcp_tools(
@@ -39,9 +46,9 @@ async def get_mcp_tools(
         {
             "rio_mcp": {
                 "transport": "streamable_http",
-                "url": env.MCP_SERVER_URL,
+                "url": MCP_SERVER_URL,
                 "headers": {
-                    "Authorization": f"Bearer {env.MCP_API_TOKEN}",
+                    "Authorization": f"Bearer {MCP_API_TOKEN}",
                 },
             },
         }

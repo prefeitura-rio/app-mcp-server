@@ -142,7 +142,7 @@ class AppContext:
 
 ### D3 — `Settings` validado no lugar das 81 constantes de env (CHATR-149) — **superseded**
 
-> **Corrigido (C6).** Esta decisão foi re-planejada com muito mais profundidade em [CHATR-154](https://iplanrio-pcrj.atlassian.net/browse/CHATR-154), cuja decisão está registrada no próprio card (o ADR `CHATR-154-config-pydantic-settings.md` ainda não foi escrito), com 8 sub-tasks e um destino registrado para cada uma das 89 variáveis do serviço. **CHATR-149 é fechada como superseded** e o épico passa a ter seis sub-tasks. O texto abaixo fica como registro do diagnóstico que originou o CHATR-154.
+> **Corrigido (C6).** Esta decisão foi re-planejada com muito mais profundidade em [CHATR-154](https://iplanrio-pcrj.atlassian.net/browse/CHATR-154), cuja decisão está registrada no próprio card e, conforme as fases são entregues, em [CHATR-154-config-pydantic-settings.md](CHATR-154-config-pydantic-settings.md), com 8 sub-tasks e um destino registrado para cada uma das 89 variáveis do serviço. **CHATR-149 é fechada como superseded** e o épico passa a ter seis sub-tasks. O texto abaixo fica como registro do diagnóstico que originou o CHATR-154.
 
 Mudança de maior impacto e de maior raio. Não é cosmética — resolve três coisas de uma vez:
 
