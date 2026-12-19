@@ -1,0 +1,62 @@
+name: Promote Staging Reload
+
+'on':
+  # O gatilho de OPS-694 usa workflow_dispatch em main com Actions: write.
+  workflow_dispatch:
+    inputs:
+      preview_hash:
+        description: 'Hash esperado do ReplicaSet em preview (status.blueGreen.previewSelector)'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  promote-reload:
+    if: github.repository == 'prefeitura-rio/app-mcp-server' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: deploy-staging
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: staging
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON_STAGING }}
+
+      - name: Set up gcloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          version: "570.0.0"
+
+      - name: Configure kubectl for staging GKE
+        run: |
+          gcloud components install gke-gcloud-auth-plugin
+          gcloud container clusters get-credentials --dns-endpoint application \
+            --region=us-central1 --project=rj-superapp-staging
+
+      - name: Fetch staging E2E credentials from Infisical
+        uses: Infisical/secrets-action@v1.0.15
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
+          env-slug: staging
+          domain: ${{ secrets.INFISICAL_URL }}
+
+      - name: Test and conditionally promote the requested reload
+        env:
+          EXPECTED_PREVIEW_HASH: ${{ inputs.preview_hash }}
+          PREVIEW_CONSULTA_TIPO: ${{ vars.PREVIEW_CONSULTA_TIPO }}
+          PREVIEW_CONSULTA_VALOR: ${{ secrets.PREVIEW_CONSULTA_VALOR }}
+          PREVIEW_CONSULTA_ANO_AUTO_INFRACAO: ${{ secrets.PREVIEW_CONSULTA_ANO_AUTO_INFRACAO }}
+        run: python3 -m scripts.ci.promote_staging_reload
