@@ -1,5 +1,10 @@
 """
 Configurações centralizadas para o servidor FastMCP.
+
+Este módulo também é a fachada das configurações por contexto (CHATR-154):
+`settings.redis.REDIS_URL` resolve o contexto `redis` no primeiro acesso. A
+`class Settings` e as constantes abaixo não leem esses contextos e saem daqui no
+CHATR-161.
 """
 
 import os
@@ -71,3 +76,17 @@ FEATURES_CONFIG = {
         "include_weather": False,  # Para futuras expansões
     },
 }
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve `settings.<contexto>` sob demanda (PEP 562)."""
+    if not name.startswith("_"):
+        # Import tardio: `src/__init__.py` importa este módulo, e nem todo
+        # processo que importa `src` precisa do pydantic-settings.
+        from src.config.base import ContextoDesconhecidoError, get_config
+
+        try:
+            return get_config(name)
+        except ContextoDesconhecidoError:
+            pass
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
