@@ -418,18 +418,6 @@ COR_ALERT_WRITE_DEADLINE_SECONDS = float(
 
 PROXY_URL = getenv_or_action("PROXY_URL")
 
-## EAI-Engine
-MCP_SERVER_URL = getenv_or_action("MCP_SERVER_URL", action="ignore")
-MCP_API_TOKEN = getenv_or_action("MCP_API_TOKEN", action="ignore")
-
-
-EAI_GATEWAY_API_URL = getenv_or_action("EAI_GATEWAY_API_URL", action="ignore")
-EAI_GATEWAY_API_TOKEN = getenv_or_action("EAI_GATEWAY_API_TOKEN", action="ignore")
-
-PROJECT_ID = getenv_or_action("PROJECT_ID", action="ignore")
-GCS_BUCKET = getenv_or_action("GCS_BUCKET", action="ignore")
-
-
 OTEL_SERVICE_NAME = getenv_or_action(
     "OTEL_SERVICE_NAME", default="app-mcp-server", action="ignore"
 )
@@ -439,14 +427,6 @@ OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = getenv_or_action(
 OTEL_EXPORTER_OTLP_TRACES_HEADERS = getenv_or_action(
     "OTEL_EXPORTER_OTLP_TRACES_HEADERS", action="ignore"
 )
-
-# Short-term memory limits (kept as strings for deployment)
-SHORT_MEMORY_TIME_LIMIT = getenv_or_action(
-    "SHORT_MEMORY_TIME_LIMIT", default="30"
-)  # in days
-SHORT_MEMORY_TOKEN_LIMIT = getenv_or_action(
-    "SHORT_MEMORY_TOKEN_LIMIT", default="50000"
-)  # in tokens
 
 # SGRC Configuration
 SGRC_URL = getenv_or_action("SGRC_URL")
