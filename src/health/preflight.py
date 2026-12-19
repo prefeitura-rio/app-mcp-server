@@ -31,17 +31,13 @@ from types import MappingProxyType
 from typing import List, Mapping, Optional, Tuple
 
 from src.config import gemini_search, google_auth
+from src.config.loader import load_dotenv
 from src.utils.infisical import getenv_or_action
 from src.utils.log import logger
 
-# `src/config/env.py` carrega este arquivo no import; como o preflight roda
-# antes dele, precisa enxergar as mesmas variáveis — caso contrário, quem usa
-# `.env` local veria o preflight reprovar tudo. `load_dotenv` não sobrescreve
-# variáveis já presentes no ambiente, então a precedência não muda.
-if os.path.exists("src/config/.env"):
-    import dotenv
-
-    dotenv.load_dotenv(dotenv_path="src/config/.env")
+# O preflight roda antes do `src/config/env.py` e precisa enxergar as mesmas
+# variáveis: sem isto, quem usa `.env` local o veria reprovar tudo.
+load_dotenv()
 
 # Variáveis sem `default` e sem `action="ignore"/"warn"` em src/config/env.py,
 # ou seja, aquelas cujo import já derruba o processo — só que uma de cada vez.

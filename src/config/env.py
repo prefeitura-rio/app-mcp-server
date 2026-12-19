@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 
 from loguru import logger
@@ -6,6 +5,7 @@ from loguru import logger
 from src.config.gemini_search import ENV_NAME as SEARCH_CONFIG_ENV_NAME
 from src.config.gemini_search import parse_search_config
 from src.config.google_auth import MODE_ADC, MODE_KEY, parse_google_auth_mode
+from src.config.loader import load_dotenv
 from src.utils.infisical import getenv_or_action
 
 
@@ -16,11 +16,7 @@ def getenv_bool(env_name: str, *, default: str, action: str = "ignore") -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-# if file .env exists, load it
-if os.path.exists("src/config/.env"):
-    import dotenv
-
-    dotenv.load_dotenv(dotenv_path="src/config/.env")
+load_dotenv()
 
 
 ENVIRONMENT = getenv_or_action("ENVIRONMENT", default="staging", action="ignore")

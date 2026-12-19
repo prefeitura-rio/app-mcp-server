@@ -1,58 +1,15 @@
 # -*- coding: utf-8 -*-
-from functools import lru_cache
 from os import getenv
-from typing import List, Dict
-from pathlib import Path
+from typing import List
 from loguru import logger
-
-
-def _load_dotenv() -> Dict[str, str]:
-    """Carrega variáveis do arquivo .env na raiz do projeto.
-
-    Só o parse de um `.env` encontrado é memoizado (`_read_dotenv`): sem o
-    arquivo, devolve `{}` a cada chamada, e um `.env` que apareça depois ainda
-    é visto.
-
-    Returns:
-        Dict[str, str]: Dicionário com as variáveis do arquivo .env
-    """
-    if not Path(".env").exists():
-        return {}
-
-    return _read_dotenv()
-
-
-@lru_cache(maxsize=1)
-def _read_dotenv() -> Dict[str, str]:
-    """Faz o parse do `.env`, memoizado (nos testes, `.cache_clear()`)."""
-    env_path = Path(".env")
-    env_vars = {}
-    with open(env_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-
-            # Processa linhas com formato KEY=VALUE
-            if "=" in line:
-                key, value = line.split("=", 1)
-                key = key.strip()
-                value = value.strip()
-
-                # Remove aspas se existirem
-                if value and len(value) >= 2:
-                    if (value[0] == value[-1] == '"') or (value[0] == value[-1] == "'"):
-                        value = value[1:-1]
-
-                env_vars[key] = value
-
-    return env_vars
 
 
 def getenv_or_action(
     env_name: str, *, action: str = "raise", default: str = None
 ) -> str:
     """Get an environment variable or raise an exception.
+
+    Lê só `os.environ`. O `.env` local chega lá por `src/config/loader.py`.
 
     Args:
         env_name (str): The name of the environment variable.
@@ -71,15 +28,11 @@ def getenv_or_action(
     if action not in ["raise", "warn", "ignore"]:
         raise ValueError("action must be one of 'raise', 'warn', or 'ignore'")
 
-    # Tenta obter a variável do ambiente
-    value = getenv(env_name, None)
-
-    # Se não encontrar, tenta obter do arquivo .env
+    value = getenv(env_name)
     if value is None:
-        env_vars = _load_dotenv()
-        value = env_vars.get(env_name, default)
+        value = default
 
-    # Se ainda não encontrou, aplica a ação especificada
+    # Sem valor nem default, aplica a ação especificada
     if value is None:
         if action == "raise":
             raise EnvironmentError(f"Environment variable {env_name} is not set.")
