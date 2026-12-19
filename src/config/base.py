@@ -17,17 +17,75 @@ from __future__ import annotations
 
 from functools import lru_cache
 from importlib import import_module
-from typing import Any, NamedTuple
+from typing import Annotated, Any, NamedTuple
 
-from pydantic import ValidationError
+from loguru import logger
+from pydantic import (
+    BeforeValidator,
+    StringConstraints,
+    ValidationError,
+    ValidationInfo,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Módulos que declaram contextos. Um contexto só existe para a fachada e para o
 # `validate_all()` depois de importado, então todo módulo novo entra aqui.
-MODULOS_DE_CONTEXTO: tuple[str, ...] = ()
+MODULOS_DE_CONTEXTO: tuple[str, ...] = (
+    "src.config.auth",
+    "src.config.bigquery",
+    "src.config.gcp",
+    "src.config.gemini",
+    "src.config.geo",
+    "src.config.health",
+    "src.config.observability",
+    "src.config.pgm",
+    "src.config.redis",
+    "src.config.rmi",
+    "src.config.rock_in_rio",
+    "src.config.runtime",
+    "src.config.search",
+    "src.config.sgrc",
+    "src.config.short_url",
+    "src.config.workflows.equipments",
+    "src.config.workflows.iptu",
+    "src.config.workflows.poda",
+)
 
 # Nome do contexto -> classe. Preenchido por `BaseConfig.__init_subclass__`.
 _registro: dict[str, type[BaseConfig]] = {}
+
+
+def _separa_por_virgula(valor: Any) -> Any:
+    if not isinstance(valor, str):
+        return valor
+    return frozenset(item.strip() for item in valor.split(",") if item.strip())
+
+
+def _texto_para_bool(valor: Any) -> Any:
+    if not isinstance(valor, str):
+        return valor
+    return valor.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+#: Lista separada por vírgula, sem vazios nem repetidos.
+ConjuntoCsv = Annotated[frozenset[str], BeforeValidator(_separa_por_virgula)]
+#: 1, true, yes, y ou on ligam, em qualquer caixa; qualquer outro texto desliga.
+Booleano = Annotated[bool, BeforeValidator(_texto_para_bool)]
+TextoAparado = Annotated[str, StringConstraints(strip_whitespace=True)]
+
+
+def numero_invalido_vale_o_padrao(
+    cls: type[BaseConfig], valor: Any, info: ValidationInfo
+) -> Any:
+    """Para `field_validator(..., mode="before")` em ajuste fino que não deve
+    derrubar o boot: o que não for número vira o default, com aviso no log."""
+    try:
+        return float(valor)
+    except (TypeError, ValueError):
+        padrao = cls.model_fields[info.field_name].default
+        logger.warning(f"{info.field_name} inválida; usando o padrão de {padrao}s.")
+        return padrao
 
 
 class ContextoDesconhecidoError(LookupError):
@@ -54,9 +112,6 @@ class BaseConfig(BaseSettings):
         # Campo em maiúsculas, igual à variável. Sem `env_prefix`: o prefixo do
         # nome não corresponde ao contexto que consome a variável.
         case_sensitive=True,
-        # Variável vazia conta como ausente: vale o default ou, se obrigatória,
-        # é reportada como faltante, como o preflight já faz.
-        env_ignore_empty=True,
         # Listas e conjuntos chegam ao validador como texto. O padrão seria
         # decodificar JSON, e as nossas são separadas por vírgula.
         enable_decoding=False,
@@ -75,6 +130,19 @@ class BaseConfig(BaseSettings):
                 f"{registrada.__qualname__} e por {cls.__qualname__}."
             )
         _registro[contexto] = cls
+
+    @model_validator(mode="before")
+    @classmethod
+    def _em_branco_conta_como_ausente(cls, dados: Any) -> Any:
+        """Vazia ou só com espaços: vale o default ou, se obrigatória, é
+        reportada como faltante, como o preflight já faz."""
+        if not isinstance(dados, dict):
+            return dados
+        return {
+            nome: valor
+            for nome, valor in dados.items()
+            if not (isinstance(valor, str) and not valor.strip())
+        }
 
     def __repr_args__(self) -> list[tuple[str | None, Any]]:
         """Omite os campos de `repr` e `str`: há segredo entre os valores."""

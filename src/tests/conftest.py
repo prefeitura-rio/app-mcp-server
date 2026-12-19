@@ -74,3 +74,17 @@ def app_context():
         # Quem criou o pool de leituras num teste não o deixa para o seguinte.
         ctx.shutdown_read_executor()
         set_app_context(anterior)
+
+
+@pytest.fixture(autouse=True)
+def configs_do_teste():
+    """Cada teste lê os contextos de `src/config/` do ambiente dele (CHATR-158).
+
+    As instâncias ficam em cache no processo: sem isto, a criada com as
+    variáveis de um teste valeria para os seguintes.
+    """
+    from src.config import base
+
+    base._reset()
+    yield
+    base._reset()

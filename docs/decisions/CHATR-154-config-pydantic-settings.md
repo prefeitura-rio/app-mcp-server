@@ -1,7 +1,7 @@
 # Configuração em pydantic-settings, dividida por contexto
 
 - **Épico**: [CHATR-154](https://iplanrio-pcrj.atlassian.net/browse/CHATR-154)
-- **Status**: em andamento; entregues a fase 1 (CHATR-155), exceto `GOVBR_*`, a fase 2 (CHATR-156) e a fase 3 (CHATR-157)
+- **Status**: em andamento; entregues a fase 1 (CHATR-155), exceto `GOVBR_*`, a fase 2 (CHATR-156), a fase 3 (CHATR-157) e a fase 4 (CHATR-158)
 - **Data**: 2026-12-19
 
 O desenho completo e as 8 fases estão no card. Este documento registra as
@@ -45,9 +45,9 @@ Decisões:
 - **A fachada fica no `settings.py` atual.** Um `__getattr__` de módulo convive
   com a `class Settings` e as constantes, então não foi preciso nome provisório.
   A fase 7 só retira o que não é configuração.
-- **Variável vazia conta como ausente** (`env_ignore_empty`). Vale o default ou,
-  se for obrigatória, é reportada como faltante. Valor só com espaços ainda
-  passa, e o preflight atual o reprova: a fase 5 precisa manter isso.
+- **Variável vazia conta como ausente.** Vale o default ou, se for obrigatória, é
+  reportada como faltante. Desde a fase 4, valor só com espaços também, como o
+  preflight já fazia.
 - **Listas chegam como texto ao validador** (`enable_decoding=False`). O padrão
   do pydantic-settings é decodificar JSON, e as nossas são separadas por vírgula.
 - **O valor recebido não aparece** em mensagem de erro, no `validate_all()` nem
@@ -87,3 +87,62 @@ Bibliotecas que leem `os.environ` direto, e por isso dependem da exportação:
 | `fastmcp` | `FASTMCP_*`. Também lê por conta própria um `.env` na raiz, só para essas variáveis |
 | `httpx` | Proxy e certificados (`SSL_CERT_FILE`) |
 | `langchain_core`, `langsmith` | Tracing do LangSmith |
+
+## Fase 4: os contextos (CHATR-158)
+
+91 variáveis em 18 módulos. O `env.py` virou um shim que reexporta tudo, e
+nenhum consumidor mudou.
+
+| Módulo | Variáveis | Quem consome |
+| --- | --- | --- |
+| `runtime.py` | 8 | `app.py`, `main.py`, vários |
+| `auth.py` | 4 | `middleware/`, `app.py` |
+| `gcp.py` | 5 | `utils/bigquery.py`, `utils/gcs_storage.py` |
+| `bigquery.py` | 21 | `utils/bigquery.py`, `cor_alert_tools.py` |
+| `redis.py` | 2 | `context.py`, `multi_step_service/core/` |
+| `gemini.py` | 4 | `google_search/` |
+| `search.py` | 3 | `tools/search.py` |
+| `geo.py` | 4 | equipamentos, alerta do COR, poda |
+| `rmi.py` | 5 | `utils/rmi_oauth2.py`, `tools/memory.py` |
+| `pgm.py` | 6 | `tools/divida_ativa.py`, `tools/pgm_token.py`, poda |
+| `sgrc.py` | 3 | só o pacote `prefeitura_rio` |
+| `observability.py` | 6 | `observability/`, `utils/error_interceptor.py` |
+| `health.py` | 5 | `health/` (a partir da fase 6) |
+| `short_url.py` | 2 | `utils/short_url.py` |
+| `rock_in_rio.py` | 2 | `tools/rock_in_rio/` (a partir da fase 6) |
+| `workflows/iptu.py` | 9 | `iptu_pagamento/` |
+| `workflows/poda.py` | 1 | `poda_de_arvore/` |
+| `workflows/equipments.py` | 1 | equipamentos |
+
+O que mudou em relação ao card, escrito em agosto:
+
+- **`short_url.py` é um contexto próprio.** O encurtador deixou de ser do IPTU e
+  virou utilitário compartilhado (CHATR-176).
+- **`rock_in_rio.py` é novo.** As duas variáveis surgiram depois do levantamento.
+- **`DIVIDA_ATIVA_USE_FAKE_API` não foi declarada.** Só existe o nome, numa
+  constante que ninguém usa.
+- **`GOVBR_*` ficam no `env.py`**, sem contexto, até a confirmação da fase 1.
+
+Decisões:
+
+- **`BIGQUERY_PROJECT_ID` fica em `gcp.py`**, porque a obrigatoriedade dela e a
+  das chaves depende de `GOOGLE_AUTH_MODE`. Cada uma é validada no próprio campo:
+  um validador do modelo só roda quando todos os campos passam, e a faltante
+  ficaria fora do relatório.
+- **`IS_LOCAL` só liga com o texto exato `true`.** O modo local afrouxa a
+  autenticação, então não se aceita mais formas do que antes.
+- **`health.py` e `rock_in_rio.py` toleram valor inválido**, com aviso no log.
+  São ajuste fino e não devem derrubar o boot.
+- **`DEBUG` e `LOG_LEVEL` estão declaradas, mas ainda são lidas por
+  `class Settings`**, até a fase 7.
+
+### Diferença de comportamento
+
+O `env.py` antigo e o novo foram comparados em 1.168 combinações de valor. Com as
+variáveis preenchidas e válidas, ou ausentes, tipo e valor são os mesmos. Muda:
+
+| Caso | Antes | Agora |
+| --- | --- | --- |
+| Opcional em branco | Texto em branco, ou erro se fosse número | Default |
+| Obrigatória em branco, fora do preflight | Passava | Erro. O preflight já reprovava |
+| Faltante ou inválida no import do `env.py` | Erro na primeira | Um erro só, com todas |

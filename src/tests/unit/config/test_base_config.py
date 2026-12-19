@@ -131,10 +131,11 @@ def test_validacao_condicional_e_reportada_sem_variavel(monkeypatch):
     assert "FILA_LIMITE é obrigatória" in problema.mensagem
 
 
-def test_variavel_vazia_conta_como_ausente(monkeypatch):
+@pytest.mark.parametrize("vazio", ["", "   "])
+def test_variavel_em_branco_conta_como_ausente(monkeypatch, vazio):
     _declara_fila()
-    monkeypatch.setenv("FILA_URL", "")
-    monkeypatch.setenv("FILA_LIMITE", "")
+    monkeypatch.setenv("FILA_URL", vazio)
+    monkeypatch.setenv("FILA_LIMITE", vazio)
 
     (problema,) = base.validate_all()
     assert (problema.variavel, problema.tipo) == ("FILA_URL", "missing")
